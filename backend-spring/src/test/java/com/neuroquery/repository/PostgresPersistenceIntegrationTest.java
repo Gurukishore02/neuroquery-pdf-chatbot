@@ -5,20 +5,30 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.neuroquery.dto.DocumentDetailResponse;
 import com.neuroquery.entity.ChatConversation;
 import com.neuroquery.entity.ChatMessage;
 import com.neuroquery.entity.Document;
 import com.neuroquery.entity.DocumentChunk;
 import com.neuroquery.entity.User;
+import com.neuroquery.service.DocumentService;
 import com.neuroquery.support.PostgresAvailableCondition;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.transaction.annotation.Transactional;
 
 @SpringBootTest
@@ -26,23 +36,19 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional
 class PostgresPersistenceIntegrationTest {
 
-  @Autowired
-  private UserRepository userRepository;
+  @Autowired private UserRepository userRepository;
 
-  @Autowired
-  private DocumentRepository documentRepository;
+  @Autowired private DocumentRepository documentRepository;
 
-  @Autowired
-  private DocumentChunkRepository documentChunkRepository;
+  @Autowired private DocumentChunkRepository documentChunkRepository;
 
-  @Autowired
-  private ChatConversationRepository chatConversationRepository;
+  @Autowired private ChatConversationRepository chatConversationRepository;
 
-  @Autowired
-  private ChatMessageRepository chatMessageRepository;
+  @Autowired private ChatMessageRepository chatMessageRepository;
 
-  @Autowired
-  private JdbcTemplate jdbcTemplate;
+  @Autowired private DocumentService documentService;
+
+  @Autowired private JdbcTemplate jdbcTemplate;
 
   @Test
   void flywayMigrationsAndPgvectorExtensionAreActive() {
@@ -80,7 +86,7 @@ class PostgresPersistenceIntegrationTest {
     embedding[0] = 1.0f;
 
     DocumentChunk chunk = new DocumentChunk();
-    chunk.setDocument(doc);
+    doc.addChunk(chunk);
     chunk.setChunkIndex(1);
     chunk.setPageNumber(1);
     chunk.setContent("NeuroQuery uses 3072-dimensional Gemini embeddings.");
@@ -126,5 +132,52 @@ class PostgresPersistenceIntegrationTest {
         chatMessageRepository.findAllByConversationIdOrderByCreatedAtAsc(conversation.getId());
     assertEquals(1, messages.size());
     assertTrue(messages.get(0).isFoundInDocument());
+  }
+
+  @Test
+  void uploadsExtractsChunksAndDeletesMultiPagePdfInPostgres() throws IOException {
+    byte[] pdfBytes;
+    try (PDDocument pdf = new PDDocument();
+        ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+      PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+      for (int p = 1; p <= 2; p++) {
+        PDPage page = new PDPage();
+        pdf.addPage(page);
+        try (PDPageContentStream cs = new PDPageContentStream(pdf, page)) {
+          cs.beginText();
+          cs.setFont(font, 12);
+          cs.newLineAtOffset(50, 700);
+          cs.showText("Integration test page " + p + " content " + UUID.randomUUID());
+          cs.endText();
+        }
+      }
+      pdf.save(out);
+      pdfBytes = out.toByteArray();
+    }
+
+    MockMultipartFile file =
+        new MockMultipartFile("file", "integration-test.pdf", "application/pdf", pdfBytes);
+
+    DocumentDetailResponse uploaded = documentService.uploadAndProcessPdf(file);
+    assertNotNull(uploaded.id());
+    assertEquals(2, uploaded.pageCount());
+    assertEquals(2, uploaded.chunkCount());
+    assertFalse(uploaded.ocrRequired());
+    assertEquals("extracted", uploaded.indexingStatus());
+
+    DocumentDetailResponse fetched = documentService.getDocument(uploaded.id());
+    assertEquals(uploaded.id(), fetched.id());
+    assertEquals(2, fetched.chunkCount());
+
+    List<DocumentChunk> chunks =
+        documentChunkRepository.findAllByDocumentIdOrderByChunkIndexAsc(uploaded.id());
+    assertEquals(2, chunks.size());
+    assertEquals(1, chunks.get(0).getPageNumber());
+    assertEquals(2, chunks.get(1).getPageNumber());
+    assertEquals(uploaded.id(), chunks.get(0).getDocument().getId());
+
+    documentService.deleteDocument(uploaded.id());
+    assertEquals(0L, documentChunkRepository.countByDocumentId(uploaded.id()));
+    assertTrue(documentRepository.findById(uploaded.id()).isEmpty());
   }
 }

@@ -79,6 +79,9 @@ public class Document {
   @Column(name = "indexed_chunks", nullable = false)
   private int indexedChunks = 0;
 
+  @Column(name = "ocr_required", nullable = false)
+  private boolean ocrRequired = false;
+
   @Column(name = "indexing_error", columnDefinition = "TEXT")
   private String indexingError;
 
@@ -234,6 +237,14 @@ public class Document {
     this.indexedChunks = indexedChunks;
   }
 
+  public boolean isOcrRequired() {
+    return ocrRequired;
+  }
+
+  public void setOcrRequired(boolean ocrRequired) {
+    this.ocrRequired = ocrRequired;
+  }
+
   public String getIndexingError() {
     return indexingError;
   }
@@ -264,6 +275,16 @@ public class Document {
 
   public void setUpdatedAt(Instant updatedAt) {
     this.updatedAt = updatedAt;
+  }
+
+  public void addChunk(DocumentChunk chunk) {
+    chunks.add(chunk);
+    chunk.setDocument(this);
+  }
+
+  public void removeChunk(DocumentChunk chunk) {
+    chunks.remove(chunk);
+    chunk.setDocument(null);
   }
 
   public List<DocumentChunk> getChunks() {

@@ -7,6 +7,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 /**
@@ -15,9 +18,44 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
-  @ExceptionHandler(IllegalArgumentException.class)
+  @ExceptionHandler(InvalidUploadException.class)
+  public ResponseEntity<ApiErrorResponse> handleInvalidUpload(
+      InvalidUploadException ex, HttpServletRequest request) {
+    return buildError(HttpStatus.BAD_REQUEST, ex.getMessage(), request);
+  }
+
+  @ExceptionHandler(PdfProcessingException.class)
+  public ResponseEntity<ApiErrorResponse> handlePdfProcessing(
+      PdfProcessingException ex, HttpServletRequest request) {
+    return buildError(ex.getStatus(), ex.getMessage(), request);
+  }
+
+  @ExceptionHandler(EmbeddingException.class)
+  public ResponseEntity<ApiErrorResponse> handleEmbedding(
+      EmbeddingException ex, HttpServletRequest request) {
+    return buildError(ex.getStatus(), ex.getMessage(), request);
+  }
+
+  @ExceptionHandler(ResourceNotFoundException.class)
+  public ResponseEntity<ApiErrorResponse> handleResourceNotFound(
+      ResourceNotFoundException ex, HttpServletRequest request) {
+    return buildError(HttpStatus.NOT_FOUND, ex.getMessage(), request);
+  }
+
+  @ExceptionHandler(MaxUploadSizeExceededException.class)
+  public ResponseEntity<ApiErrorResponse> handleMaxUploadSize(
+      MaxUploadSizeExceededException ex, HttpServletRequest request) {
+    return buildError(
+        HttpStatus.CONTENT_TOO_LARGE, "Uploaded PDF exceeds the maximum allowed size.", request);
+  }
+
+  @ExceptionHandler({
+    IllegalArgumentException.class,
+    MissingServletRequestPartException.class,
+    MethodArgumentTypeMismatchException.class
+  })
   public ResponseEntity<ApiErrorResponse> handleBadRequest(
-      IllegalArgumentException ex, HttpServletRequest request) {
+      Exception ex, HttpServletRequest request) {
     return buildError(HttpStatus.BAD_REQUEST, ex.getMessage(), request);
   }
 

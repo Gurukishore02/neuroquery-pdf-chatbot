@@ -1,47 +1,42 @@
 package com.neuroquery.support;
 
-import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
-import java.net.URI;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import org.junit.jupiter.api.extension.ConditionEvaluationResult;
 import org.junit.jupiter.api.extension.ExecutionCondition;
 import org.junit.jupiter.api.extension.ExtensionContext;
 
 /**
- * Enables PostgreSQL-backed integration tests only when a PostgreSQL TCP endpoint is reachable.
- * Avoids faking PostgreSQL/pgvector behavior when no database server is available.
+ * Enables PostgreSQL-backed integration tests only when PostgreSQL is reachable and
+ * configured credentials (DB_URL, DB_USERNAME, DB_PASSWORD) authenticate successfully.
  */
 public class PostgresAvailableCondition implements ExecutionCondition {
 
   @Override
   public ConditionEvaluationResult evaluateExecutionCondition(ExtensionContext context) {
-    String dbUrl = System.getenv("DB_URL");
-    if (dbUrl == null || dbUrl.isBlank()) {
-      dbUrl = "jdbc:postgresql://localhost:5432/neuroquery";
+    String dbUrl = envOrDefault("DB_URL", "jdbc:postgresql://localhost:5432/neuroquery");
+    String username = envOrDefault("DB_USERNAME", "postgres");
+    String password = System.getenv("DB_PASSWORD");
+    if (password == null) {
+      password = "";
     }
 
-    String host = "localhost";
-    int port = 5432;
+    int previousTimeout = DriverManager.getLoginTimeout();
     try {
-      String stripped = dbUrl.startsWith("jdbc:") ? dbUrl.substring(5) : dbUrl;
-      URI uri = URI.create(stripped);
-      if (uri.getHost() != null) {
-        host = uri.getHost();
+      DriverManager.setLoginTimeout(2);
+      try (Connection ignored = DriverManager.getConnection(dbUrl, username, password)) {
+        return ConditionEvaluationResult.enabled("PostgreSQL connection verified at " + dbUrl);
       }
-      if (uri.getPort() > 0) {
-        port = uri.getPort();
-      }
-    } catch (Exception ignored) {
-      // Fallback to default localhost:5432
-    }
-
-    try (Socket socket = new Socket()) {
-      socket.connect(new InetSocketAddress(host, port), 500);
-      return ConditionEvaluationResult.enabled("PostgreSQL is reachable at " + host + ":" + port);
-    } catch (IOException ex) {
+    } catch (Exception ex) {
       return ConditionEvaluationResult.disabled(
-          "PostgreSQL is unavailable at " + host + ":" + port + " (" + ex.getMessage() + ")");
+          "PostgreSQL integration skipped for " + dbUrl + ": " + ex.getMessage());
+    } finally {
+      DriverManager.setLoginTimeout(previousTimeout);
     }
+  }
+
+  private String envOrDefault(String key, String fallback) {
+    String value = System.getenv(key);
+    return (value == null || value.isBlank()) ? fallback : value;
   }
 }
