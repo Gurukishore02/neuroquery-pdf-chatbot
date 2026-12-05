@@ -5,6 +5,9 @@ import { PdfViewer } from './components/PdfViewer.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
 import { DocumentInfo, ChatMessage, SampleDocumentItem, RelatedVisual } from './types.ts';
 import { base64ToBlobUrl } from './utils/formatters.ts';
+import { getApiErrorMessage } from './services/api.ts';
+import { documentService, DocumentStatusResponse } from './services/documentService.ts';
+import { chatService } from './services/chatService.ts';
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentInfo[]>(() => {
@@ -41,9 +44,7 @@ export default function App() {
       const existing = documents.find((item) => item.id === documentId);
       let selected = existing;
       if (!selected?.blobUrl) {
-        const res = await fetch(`/api/documents/${documentId}`);
-        if (!res.ok) throw new Error('Could not load PDF document');
-        const data = await res.json();
+        const data = await documentService.getDocument(documentId);
         selected = {
           ...existing,
           id: data.id,
@@ -59,7 +60,7 @@ export default function App() {
           visualIndexStatus: data.visualIndexStatus,
           indexingError: data.indexingError,
           visualIndexError: data.visualIndexError,
-          blobUrl: base64ToBlobUrl(data.base64),
+          blobUrl: data.base64 ? base64ToBlobUrl(data.base64) : undefined,
         };
         setDocuments((previous) => previous.map((item) => item.id === documentId ? selected! : item));
       }
@@ -72,15 +73,12 @@ export default function App() {
 
       // Load persistent chat history from Supabase / backend API
       try {
-        const chatRes = await fetch(`/api/documents/${documentId}/chat`);
-        if (chatRes.ok) {
-          const chatData = await chatRes.json();
-          if (Array.isArray(chatData.messages) && chatData.messages.length > 0) {
-            setConversations((previous) => ({
-              ...previous,
-              [documentId]: chatData.messages,
-            }));
-          }
+        const serverMessages = await chatService.getChatHistory(documentId);
+        if (serverMessages.length > 0) {
+          setConversations((previous) => ({
+            ...previous,
+            [documentId]: serverMessages,
+          }));
         }
       } catch (chatErr) {
         console.warn('Could not load chat history from server:', chatErr);
@@ -100,16 +98,13 @@ export default function App() {
     let cancelled = false;
     async function loadLibrary() {
       try {
-        const [documentsResponse, samplesResponse] = await Promise.all([
-          fetch('/api/documents'),
-          fetch('/api/samples'),
+        const [documentsResult, samplesResult] = await Promise.allSettled([
+          documentService.getDocuments(),
+          documentService.getSamples(),
         ]);
-        const availableDocuments = documentsResponse.ok
-          ? (await documentsResponse.json()).documents as DocumentInfo[]
-          : [];
-        if (samplesResponse.ok) {
-          const data = await samplesResponse.json();
-          if (!cancelled) setSamples(data.samples || []);
+        const availableDocuments = documentsResult.status === 'fulfilled' ? documentsResult.value : [];
+        if (samplesResult.status === 'fulfilled' && !cancelled) {
+          setSamples(samplesResult.value);
         }
         if (cancelled) return;
 
@@ -160,12 +155,14 @@ export default function App() {
       requestInProgress = true;
       try {
         const pendingDocuments = documents.filter(needsStatusPolling);
-        const statuses = await Promise.all(pendingDocuments.map(async (item) => {
-          const response = await fetch(`/api/documents/${item.id}/status`);
-          if (!response.ok) return null;
-          return await response.json();
-        }));
-        const statusById = new Map(statuses.filter(Boolean).map((status) => [status.documentId, status]));
+        const statuses = await Promise.all(
+          pendingDocuments.map((item) => documentService.getDocumentStatus(item.id).catch(() => null)),
+        );
+        const statusById = new Map(
+          statuses
+            .filter((status): status is DocumentStatusResponse => status !== null)
+            .map((status) => [status.documentId, status]),
+        );
         setDocuments((previous) => {
           let changed = false;
           const refreshed = previous.map((item) => {
@@ -206,21 +203,7 @@ export default function App() {
     setLoadingMessage(`Uploading ${file.name} and extracting text locally...`);
 
     try {
-      const res = await fetch('/api/documents/analyze', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/pdf',
-          'X-File-Name': encodeURIComponent(file.name),
-        },
-        body: file,
-      });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Failed to analyze PDF file.');
-      }
-
-      const analyzed = await res.json();
+      const analyzed = await documentService.analyzeDocument(file);
       const blobUrl = URL.createObjectURL(file);
 
       const newDocument: DocumentInfo = {
@@ -257,10 +240,10 @@ export default function App() {
   };
 
   const handleRetryIndexing = async (documentId: string) => {
-    const response = await fetch(`/api/documents/${documentId}/reindex`, { method: 'POST' });
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'Could not retry document indexing.');
+    try {
+      await documentService.reindexDocument(documentId);
+    } catch (err) {
+      throw new Error(getApiErrorMessage(err, 'Could not retry document indexing.'));
     }
     setDocuments((previous) => previous.map((item) => item.id === documentId
       ? { ...item, indexingStatus: 'queued', textIndexReady: false, visualIndexReady: false, visualIndexStatus: 'queued', indexedChunks: 0 }
@@ -287,22 +270,11 @@ export default function App() {
     setIsLoading(true);
 
     try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId,
-          question: questionText.trim(),
-          history: currentMessages.slice(-6).map(({ role, text }) => ({ role, text })),
-        }),
+      const data = await chatService.sendMessage({
+        documentId,
+        question: questionText.trim(),
+        history: currentMessages.slice(-6).map(({ role, text }) => ({ role, text })),
       });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Server error while generating answer.');
-      }
-
-      const data = await res.json();
 
       const assistantMessage: ChatMessage = {
         id: `msg_${Date.now()}_a`,
@@ -334,7 +306,7 @@ export default function App() {
       const errorMessage: ChatMessage = {
         id: `msg_${Date.now()}_err`,
         role: 'assistant',
-        text: `Sorry, an error occurred: ${err.message || 'Could not reach the AI service.'}. Please try asking again.`,
+        text: `Sorry, an error occurred: ${getApiErrorMessage(err, 'Could not reach the AI service.')}. Please try asking again.`,
         isError: true,
         timestamp: Date.now(),
       };
@@ -366,7 +338,7 @@ export default function App() {
     setConversations((previous) => ({ ...previous, [document.id]: [] }));
     setHighlightExcerpt(null);
     try {
-      await fetch(`/api/documents/${document.id}/chat`, { method: 'DELETE' });
+      await chatService.clearChatHistory(document.id);
     } catch (clearErr) {
       console.warn('Could not clear chat history on server:', clearErr);
     }
