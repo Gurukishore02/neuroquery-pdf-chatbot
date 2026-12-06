@@ -117,6 +117,16 @@ public class ChatConversation {
     this.updatedAt = updatedAt;
   }
 
+  public void addMessage(ChatMessage message) {
+    messages.add(message);
+    message.setConversation(this);
+  }
+
+  public void removeMessage(ChatMessage message) {
+    messages.remove(message);
+    message.setConversation(null);
+  }
+
   public List<ChatMessage> getMessages() {
     return messages;
   }

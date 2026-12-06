@@ -36,6 +36,18 @@ public class GlobalExceptionHandler {
     return buildError(ex.getStatus(), ex.getMessage(), request);
   }
 
+  @ExceptionHandler(RagChatException.class)
+  public ResponseEntity<ApiErrorResponse> handleRagChat(
+      RagChatException ex, HttpServletRequest request) {
+    return buildError(ex.getStatus(), ex.getMessage(), request);
+  }
+
+  @ExceptionHandler(DocumentNotReadyException.class)
+  public ResponseEntity<ApiErrorResponse> handleDocumentNotReady(
+      DocumentNotReadyException ex, HttpServletRequest request) {
+    return buildError(HttpStatus.CONFLICT, ex.getMessage(), request);
+  }
+
   @ExceptionHandler(ResourceNotFoundException.class)
   public ResponseEntity<ApiErrorResponse> handleResourceNotFound(
       ResourceNotFoundException ex, HttpServletRequest request) {

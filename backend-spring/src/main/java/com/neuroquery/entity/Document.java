@@ -295,6 +295,16 @@ public class Document {
     this.chunks = chunks;
   }
 
+  public void addConversation(ChatConversation conversation) {
+    conversations.add(conversation);
+    conversation.setDocument(this);
+  }
+
+  public void removeConversation(ChatConversation conversation) {
+    conversations.remove(conversation);
+    conversation.setDocument(null);
+  }
+
   public List<ChatConversation> getConversations() {
     return conversations;
   }
