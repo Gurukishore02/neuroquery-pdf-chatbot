@@ -163,4 +163,47 @@ class DocumentServiceEmbeddingTest {
     assertEquals("Rate limit exceeded", response.indexingError());
     assertEquals(1, response.chunkCount());
   }
+
+  @Test
+  void sanitizesNullCharactersFromSummaryChunksNameAndErrorBeforePersistence() {
+    MockMultipartFile file =
+        new MockMultipartFile(
+            "file",
+            "report\u0000.pdf",
+            "application/pdf",
+            "%PDF-1.4\ntest".getBytes(StandardCharsets.US_ASCII));
+    when(fileStorageService.validatePdfUpload(file)).thenReturn("report\u0000.pdf");
+    when(fileStorageService.storePdf(any())).thenReturn("stored.pdf");
+    when(pdfTextExtractionService.extract(any()))
+        .thenReturn(
+            new PdfExtractionResult(
+                1,
+                List.of(new ExtractedPage(1, "Alpha\u0000 café €", false)),
+                false,
+                "Summary\u0000 café €"));
+    when(textChunkingService.chunkPages(any()))
+        .thenReturn(List.of(new ChunkSegment(1, 1, "Alpha\u0000 café €")));
+    when(embeddingService.isAvailable()).thenReturn(true);
+    when(embeddingService.embedTexts(List.of("Alpha café €")))
+        .thenThrow(new EmbeddingException("Error\u0000 detail", HttpStatus.BAD_GATEWAY));
+
+    DocumentDetailResponse response = documentService.uploadAndProcessPdf(file);
+
+    assertEquals("report.pdf", response.name());
+    assertEquals("Summary café €", response.summary());
+    assertEquals("Error detail", response.indexingError());
+    assertFalse(response.summary().contains("\u0000"));
+
+    ArgumentCaptor<Document> docCaptor = ArgumentCaptor.forClass(Document.class);
+    verify(documentRepository).saveAndFlush(docCaptor.capture());
+    assertFalse(docCaptor.getValue().getSummary().contains("\u0000"));
+    assertFalse(docCaptor.getValue().getName().contains("\u0000"));
+    assertFalse(docCaptor.getValue().getIndexingError().contains("\u0000"));
+
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<DocumentChunk>> chunksCaptor = ArgumentCaptor.forClass(List.class);
+    verify(documentChunkRepository).saveAllAndFlush(chunksCaptor.capture());
+    assertEquals("Alpha café €", chunksCaptor.getValue().get(0).getContent());
+    assertFalse(chunksCaptor.getValue().get(0).getContent().contains("\u0000"));
+  }
 }

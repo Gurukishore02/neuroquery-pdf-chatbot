@@ -1,5 +1,6 @@
 package com.neuroquery.entity;
 
+import com.neuroquery.util.TextSanitizer;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -61,12 +62,20 @@ public class User {
     if (createdAt == null) {
       createdAt = now;
     }
+    sanitizeTextFields();
     updatedAt = now;
   }
 
   @PreUpdate
   void onUpdate() {
+    sanitizeTextFields();
     updatedAt = Instant.now();
+  }
+
+  private void sanitizeTextFields() {
+    email = TextSanitizer.stripNullChars(email);
+    fullName = TextSanitizer.stripNullChars(fullName);
+    role = TextSanitizer.stripNullChars(role);
   }
 
   public UUID getId() {

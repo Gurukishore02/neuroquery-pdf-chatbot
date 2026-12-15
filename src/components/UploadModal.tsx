@@ -143,18 +143,40 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   {documents.map((document) => {
                     const isSelected = document.id === selectedDocumentId;
                     const status = document.indexingStatus || 'ready';
-                    const textReady = document.textIndexReady ?? status === 'ready';
-                    const visualReady = document.visualIndexReady ?? true;
-                    const hasIndexError = status === 'error' || document.visualIndexStatus === 'error';
-                    const statusLabel = !textReady
-                      ? status === 'error' ? 'Indexing failed' : status === 'queued' ? 'Queued' : 'Preparing document...'
-                      : !visualReady
-                        ? document.visualIndexStatus === 'error' ? 'Ready for chat · Visual indexing failed' : 'Ready for chat · Visuals still processing'
-                        : 'Ready';
+                    const isOcrRequired = Boolean(document.ocrRequired) || status === 'ocr_required';
+                    const isExtracted = status === 'extracted';
+                    const textReady = (document.textIndexReady ?? status === 'ready') && !isOcrRequired;
+                    const visualError = document.visualIndexStatus === 'error' || Boolean(document.visualIndexError);
+                    const visualProcessing = document.visualIndexStatus === 'processing';
+                    const hasIndexError = status === 'error' || isOcrRequired || visualError;
+                    const canRetry = !isOcrRequired && (status === 'error' || isExtracted);
+                    const statusLabel = isOcrRequired
+                      ? 'OCR required'
+                      : !textReady
+                        ? status === 'error'
+                          ? 'Indexing failed'
+                          : isExtracted
+                            ? 'Awaiting embeddings'
+                            : status === 'queued'
+                              ? 'Queued'
+                              : 'Preparing document...'
+                        : visualError
+                          ? 'Ready for chat · Visual indexing failed'
+                          : visualProcessing
+                            ? 'Ready for chat · Visuals still processing'
+                            : 'Ready';
                     const statusColor = !textReady || hasIndexError
-                      ? hasIndexError ? 'text-red-600 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'
+                      ? status === 'error' || isOcrRequired || visualError
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-amber-700 dark:text-amber-400'
                       : 'text-emerald-700 dark:text-emerald-400';
-                    const statusError = textReady ? document.visualIndexError : document.indexingError;
+                    const statusError = textReady
+                      ? document.visualIndexError
+                      : document.indexingError || (isOcrRequired
+                        ? 'No extractable text found. Scanned or image-only PDF requires OCR.'
+                        : isExtracted
+                          ? 'Text extracted, awaiting embedding generation.'
+                          : undefined);
                     return (
                       <div
                         key={document.id}
@@ -177,7 +199,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                             </span>
                           </span>
                         </button>
-                        {hasIndexError && (
+                        {canRetry && (
                           <button
                             type="button"
                             onClick={async () => {

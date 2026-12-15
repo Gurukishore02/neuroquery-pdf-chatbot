@@ -1,5 +1,6 @@
 package com.neuroquery.entity;
 
+import com.neuroquery.util.TextSanitizer;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
@@ -9,6 +10,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -75,9 +77,25 @@ public class ChatMessage {
     if (metadata == null) {
       metadata = new HashMap<>();
     }
+    sanitizeTextFields();
     if (!"user".equals(role) && !"assistant".equals(role)) {
       throw new IllegalArgumentException("ChatMessage role must be 'user' or 'assistant', got: " + role);
     }
+  }
+
+  @PreUpdate
+  void onUpdate() {
+    sanitizeTextFields();
+  }
+
+  private void sanitizeTextFields() {
+    content = TextSanitizer.stripNullChars(content);
+    relevantExcerpt = TextSanitizer.stripNullCharsOrEmpty(relevantExcerpt);
+    topic = TextSanitizer.stripNullCharsOrEmpty(topic);
+    if (suggestedFollowUps != null) {
+      suggestedFollowUps = new ArrayList<>(TextSanitizer.sanitizeList(suggestedFollowUps));
+    }
+    metadata = TextSanitizer.sanitizeMetadata(metadata);
   }
 
   public UUID getId() {

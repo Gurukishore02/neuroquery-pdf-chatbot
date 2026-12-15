@@ -10,7 +10,10 @@ import com.neuroquery.exception.PdfProcessingException;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
@@ -20,6 +23,7 @@ import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 
@@ -78,6 +82,80 @@ class PdfTextExtractionServiceTest {
     PdfProcessingException ex =
         assertThrows(PdfProcessingException.class, () -> extractionService.extract(corrupted));
     assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+  }
+
+  @Test
+  void stripsNullCharactersFromExtractedPagesAndSummaryWhilePreservingUnicode() throws IOException {
+    byte[] pdfWithNulls = createPdfWithNullMappedChars("NeuroQueryX rYsumY data");
+
+    // Verify raw PDFBox extraction on this fixture indeed emits NUL before sanitization
+    try (PDDocument rawDoc = org.apache.pdfbox.Loader.loadPDF(pdfWithNulls)) {
+      String rawExtracted = new PDFTextStripper().getText(rawDoc);
+      assertTrue(rawExtracted.indexOf('\u0000') >= 0);
+    }
+
+    PdfExtractionResult result = extractionService.extract(pdfWithNulls);
+
+    assertFalse(result.requiresOcr());
+    assertEquals(1, result.pageCount());
+    assertFalse(result.summary().contains("\u0000"));
+    assertFalse(result.pages().get(0).text().contains("\u0000"));
+    assertTrue(result.summary().contains("NeuroQuery résumé data"));
+    assertTrue(result.pages().get(0).text().contains("NeuroQuery résumé data"));
+  }
+
+  @Test
+  void treatsPageContainingOnlyNullCharactersAsRequiringOcr() throws IOException {
+    byte[] nullOnlyPdf = createPdfWithNullMappedChars("XXX");
+
+    PdfExtractionResult result = extractionService.extract(nullOnlyPdf);
+
+    assertTrue(result.requiresOcr());
+    assertFalse(result.summary().contains("\u0000"));
+    assertEquals("", result.pages().get(0).text());
+  }
+
+  private byte[] createPdfWithNullMappedChars(String pageText) throws IOException {
+    String cmap =
+        """
+        /CIDInit /ProcSet findresource begin
+        12 dict begin
+        begincmap
+        /CMapType 2 def
+        1 begincodespacerange
+        <00> <FF>
+        endcodespacerange
+        2 beginbfchar
+        <58> <0000>
+        <59> <00E9>
+        endbfchar
+        endcmap
+        CMapName currentdict /CMap defineresource pop
+        end
+        end
+        """;
+
+    try (PDDocument doc = new PDDocument();
+        ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+      PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+      COSStream cmapStream = doc.getDocument().createCOSStream();
+      try (OutputStream os = cmapStream.createOutputStream()) {
+        os.write(cmap.getBytes(StandardCharsets.US_ASCII));
+      }
+      font.getCOSObject().setItem(COSName.TO_UNICODE, cmapStream);
+
+      PDPage page = new PDPage();
+      doc.addPage(page);
+      try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+        cs.beginText();
+        cs.setFont(font, 12);
+        cs.newLineAtOffset(50, 700);
+        cs.showText(pageText);
+        cs.endText();
+      }
+      doc.save(out);
+      return out.toByteArray();
+    }
   }
 
   private byte[] createTextPdf(String... pageTexts) throws IOException {

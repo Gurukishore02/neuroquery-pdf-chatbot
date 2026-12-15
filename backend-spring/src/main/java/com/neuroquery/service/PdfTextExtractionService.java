@@ -3,6 +3,7 @@ package com.neuroquery.service;
 import com.neuroquery.dto.ExtractedPage;
 import com.neuroquery.dto.PdfExtractionResult;
 import com.neuroquery.exception.PdfProcessingException;
+import com.neuroquery.util.TextSanitizer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,7 +50,8 @@ public class PdfTextExtractionService {
         stripper.setStartPage(pageNumber);
         stripper.setEndPage(pageNumber);
         String rawPageText = stripper.getText(document);
-        String normalizedText = rawPageText == null ? "" : rawPageText.replaceAll("\\s+", " ").trim();
+        String sanitizedText = TextSanitizer.stripNullCharsOrEmpty(rawPageText);
+        String normalizedText = sanitizedText.replaceAll("\\s+", " ").trim();
         boolean hasImages = pageContainsImages(document.getPage(pageNumber - 1));
 
         if (!normalizedText.isBlank()) {

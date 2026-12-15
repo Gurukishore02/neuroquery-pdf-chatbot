@@ -13,6 +13,7 @@ import com.neuroquery.exception.ResourceNotFoundException;
 import com.neuroquery.repository.DocumentChunkRepository;
 import com.neuroquery.repository.DocumentRepository;
 import com.neuroquery.repository.UserRepository;
+import com.neuroquery.util.TextSanitizer;
 import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -74,7 +75,7 @@ public class DocumentService {
 
   @Transactional
   public DocumentDetailResponse uploadAndProcessPdf(MultipartFile file) {
-    String displayName = fileStorageService.validatePdfUpload(file);
+    String displayName = TextSanitizer.stripNullCharsOrEmpty(fileStorageService.validatePdfUpload(file));
     byte[] pdfBytes = readUploadBytes(file);
     fileStorageService.validatePdfMagicBytes(pdfBytes);
 
@@ -97,10 +98,13 @@ public class DocumentService {
     if (!chunkSegments.isEmpty() && embeddingService.isAvailable()) {
       try {
         embeddings =
-            embeddingService.embedTexts(chunkSegments.stream().map(ChunkSegment::content).toList());
+            embeddingService.embedTexts(
+                chunkSegments.stream()
+                    .map(segment -> TextSanitizer.stripNullCharsOrEmpty(segment.content()))
+                    .toList());
       } catch (EmbeddingException ex) {
         log.warn("Embedding generation failed during PDF upload for '{}': {}", displayName, ex.getMessage());
-        embeddingFailure = ex.getMessage();
+        embeddingFailure = TextSanitizer.stripNullChars(ex.getMessage());
       }
     }
 
@@ -113,8 +117,9 @@ public class DocumentService {
       document.setContentType("application/pdf");
       document.setSizeBytes(pdfBytes.length);
       document.setPageCount(extraction.pageCount());
-      document.setSummary(extraction.summary());
-      document.setSuggestedQuestions(new ArrayList<>(DEFAULT_SUGGESTED_QUESTIONS));
+      document.setSummary(TextSanitizer.stripNullCharsOrEmpty(extraction.summary()));
+      document.setSuggestedQuestions(
+          new ArrayList<>(TextSanitizer.sanitizeList(DEFAULT_SUGGESTED_QUESTIONS)));
       document.setContentHash(contentHash);
       document.setVisualIndexReady(false);
       document.setVisualIndexStatus("queued");
@@ -155,7 +160,7 @@ public class DocumentService {
           DocumentChunk chunk = new DocumentChunk();
           chunk.setChunkIndex(segment.chunkIndex());
           chunk.setPageNumber(segment.pageNumber());
-          chunk.setContent(segment.content());
+          chunk.setContent(TextSanitizer.stripNullCharsOrEmpty(segment.content()));
           chunk.setMetadata(Map.of("pageNumber", segment.pageNumber()));
           if (embeddings != null) {
             chunk.setEmbedding(embeddings.get(i));
@@ -199,7 +204,8 @@ public class DocumentService {
         document.setTextIndexReady(false);
         document.setIndexedChunks(0);
         document.setIndexingError(
-            "No extractable text found. Scanned or image-only PDF requires OCR.");
+            TextSanitizer.stripNullChars(
+                "No extractable text found. Scanned or image-only PDF requires OCR."));
         documentRepository.saveAndFlush(document);
         return toDetailResponse(document, 0, pdfBytes);
       }
@@ -209,7 +215,7 @@ public class DocumentService {
         DocumentChunk chunk = new DocumentChunk();
         chunk.setChunkIndex(segment.chunkIndex());
         chunk.setPageNumber(segment.pageNumber());
-        chunk.setContent(segment.content());
+        chunk.setContent(TextSanitizer.stripNullCharsOrEmpty(segment.content()));
         chunk.setMetadata(Map.of("pageNumber", segment.pageNumber()));
         document.addChunk(chunk);
         chunks.add(chunk);
@@ -226,7 +232,10 @@ public class DocumentService {
     }
 
     List<float[]> vectors =
-        embeddingService.embedTexts(chunks.stream().map(DocumentChunk::getContent).toList());
+        embeddingService.embedTexts(
+            chunks.stream()
+                .map(chunk -> TextSanitizer.stripNullCharsOrEmpty(chunk.getContent()))
+                .toList());
     for (int i = 0; i < chunks.size(); i++) {
       chunks.get(i).setEmbedding(vectors.get(i));
     }

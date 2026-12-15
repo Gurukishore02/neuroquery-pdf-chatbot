@@ -1,5 +1,6 @@
 package com.neuroquery.entity;
 
+import com.neuroquery.util.TextSanitizer;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
@@ -72,12 +73,19 @@ public class DocumentChunk {
     if (metadata == null) {
       metadata = new HashMap<>();
     }
+    sanitizeTextFields();
     validateEmbeddingDimensions();
   }
 
   @PreUpdate
   void onUpdate() {
+    sanitizeTextFields();
     validateEmbeddingDimensions();
+  }
+
+  private void sanitizeTextFields() {
+    content = TextSanitizer.stripNullChars(content);
+    metadata = TextSanitizer.sanitizeMetadata(metadata);
   }
 
   private void validateEmbeddingDimensions() {

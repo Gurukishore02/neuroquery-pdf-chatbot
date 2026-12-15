@@ -15,14 +15,20 @@ import com.neuroquery.service.DocumentService;
 import com.neuroquery.support.PostgresAvailableCondition;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,7 +37,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.transaction.annotation.Transactional;
 
-@SpringBootTest
+@SpringBootTest(
+    properties = {
+      "spring.ai.google.genai.embedding.api-key=",
+      "spring.ai.google.genai.api-key=",
+      "GEMINI_API_KEY="
+    })
 @ExtendWith(PostgresAvailableCondition.class)
 @Transactional
 class PostgresPersistenceIntegrationTest {
@@ -178,6 +189,88 @@ class PostgresPersistenceIntegrationTest {
 
     documentService.deleteDocument(uploaded.id());
     assertEquals(0L, documentChunkRepository.countByDocumentId(uploaded.id()));
+    assertTrue(documentRepository.findById(uploaded.id()).isEmpty());
+  }
+
+  @Test
+  void uploadsAndPersistsPdfContainingNullCharactersInPostgres() throws IOException {
+    String cmap =
+        """
+        /CIDInit /ProcSet findresource begin
+        12 dict begin
+        begincmap
+        /CMapType 2 def
+        1 begincodespacerange
+        <00> <FF>
+        endcodespacerange
+        2 beginbfchar
+        <58> <0000>
+        <59> <00E9>
+        endbfchar
+        endcmap
+        CMapName currentdict /CMap defineresource pop
+        end
+        end
+        """;
+
+    byte[] pdfBytes;
+    try (PDDocument pdf = new PDDocument();
+        ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+      PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+      COSStream cmapStream = pdf.getDocument().createCOSStream();
+      try (OutputStream os = cmapStream.createOutputStream()) {
+        os.write(cmap.getBytes(StandardCharsets.US_ASCII));
+      }
+      font.getCOSObject().setItem(COSName.TO_UNICODE, cmapStream);
+
+      PDPage page = new PDPage();
+      pdf.addPage(page);
+      try (PDPageContentStream cs = new PDPageContentStream(pdf, page)) {
+        cs.beginText();
+        cs.setFont(font, 12);
+        cs.newLineAtOffset(50, 700);
+        cs.showText("NullXbyte rYsumY " + UUID.randomUUID());
+        cs.endText();
+      }
+      pdf.save(out);
+      pdfBytes = out.toByteArray();
+    }
+
+    try (PDDocument rawDoc = Loader.loadPDF(pdfBytes)) {
+      String rawExtracted = new PDFTextStripper().getText(rawDoc);
+      assertTrue(rawExtracted.indexOf('\u0000') >= 0);
+    }
+
+    MockMultipartFile file =
+        new MockMultipartFile("file", "null-bytes.pdf", "application/pdf", pdfBytes);
+
+    DocumentDetailResponse uploaded = documentService.uploadAndProcessPdf(file);
+    assertNotNull(uploaded.id());
+    assertEquals(1, uploaded.pageCount());
+    assertEquals(1, uploaded.chunkCount());
+    assertFalse(uploaded.summary().contains("\u0000"));
+    assertTrue(uploaded.summary().contains("Nullbyte résumé"));
+
+    List<DocumentChunk> chunks =
+        documentChunkRepository.findAllByDocumentIdOrderByChunkIndexAsc(uploaded.id());
+    assertEquals(1, chunks.size());
+    assertEquals(1, chunks.get(0).getPageNumber());
+    assertFalse(chunks.get(0).getContent().contains("\u0000"));
+    assertTrue(chunks.get(0).getContent().contains("Nullbyte résumé"));
+
+    // Verify direct entity persistence with NUL in suggestedQuestions/summary/other fields succeeds
+    Document persistedDoc = documentRepository.findById(uploaded.id()).orElseThrow();
+    persistedDoc.setSummary("Direct\u0000 summary café");
+    persistedDoc.setSuggestedQuestions(List.of("What\u0000 is the summary?", "Why €100?"));
+    persistedDoc.setIndexingError("Minor\u0000 note");
+    documentRepository.saveAndFlush(persistedDoc);
+
+    Document reloaded = documentRepository.findById(uploaded.id()).orElseThrow();
+    assertEquals("Direct summary café", reloaded.getSummary());
+    assertEquals(List.of("What is the summary?", "Why €100?"), reloaded.getSuggestedQuestions());
+    assertEquals("Minor note", reloaded.getIndexingError());
+
+    documentService.deleteDocument(uploaded.id());
     assertTrue(documentRepository.findById(uploaded.id()).isEmpty());
   }
 }

@@ -9,23 +9,9 @@ export interface SamplesListResponse {
   samples: SampleDocumentItem[];
 }
 
-export interface DocumentStatusResponse {
-  documentId: string;
-  status: 'queued' | 'processing' | 'ready' | 'error';
-  textIndexReady: boolean;
-  visualIndexReady: boolean;
-  visualIndexStatus: 'queued' | 'processing' | 'ready' | 'error';
-  indexedChunks: number;
-  chunkCount: number;
-  error?: string;
-  visualIndexError?: string;
-}
-
-export interface ReindexDocumentResponse {
+export interface DeleteDocumentResponse {
+  deleted: boolean;
   id: string;
-  indexingStatus: 'queued' | 'processing' | 'ready' | 'error';
-  textIndexReady: boolean;
-  visualIndexReady: boolean;
 }
 
 export const documentService = {
@@ -44,26 +30,27 @@ export const documentService = {
     return data;
   },
 
-  async getDocumentStatus(documentId: string): Promise<DocumentStatusResponse> {
-    const { data } = await apiClient.get<DocumentStatusResponse>(
-      `/api/documents/${encodeURIComponent(documentId)}/status`,
-    );
+  async uploadDocument(file: File): Promise<DocumentInfo> {
+    const formData = new FormData();
+    formData.append('file', file);
+    const { data } = await apiClient.post<DocumentInfo>('/api/documents/upload', formData);
     return data;
   },
 
   async analyzeDocument(file: File): Promise<DocumentInfo> {
-    const { data } = await apiClient.post<DocumentInfo>('/api/documents/analyze', file, {
-      headers: {
-        'Content-Type': 'application/pdf',
-        'X-File-Name': encodeURIComponent(file.name),
-      },
-    });
+    return documentService.uploadDocument(file);
+  },
+
+  async reindexDocument(documentId: string): Promise<DocumentInfo> {
+    const { data } = await apiClient.post<DocumentInfo>(
+      `/api/documents/${encodeURIComponent(documentId)}/reindex`,
+    );
     return data;
   },
 
-  async reindexDocument(documentId: string): Promise<ReindexDocumentResponse> {
-    const { data } = await apiClient.post<ReindexDocumentResponse>(
-      `/api/documents/${encodeURIComponent(documentId)}/reindex`,
+  async deleteDocument(documentId: string): Promise<DeleteDocumentResponse> {
+    const { data } = await apiClient.delete<DeleteDocumentResponse>(
+      `/api/documents/${encodeURIComponent(documentId)}`,
     );
     return data;
   },

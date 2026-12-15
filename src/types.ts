@@ -1,3 +1,11 @@
+export type DocumentIndexingStatus =
+  | 'queued'
+  | 'processing'
+  | 'extracted'
+  | 'ocr_required'
+  | 'ready'
+  | 'error';
+
 export interface DocumentInfo {
   id: string;
   name: string;
@@ -6,10 +14,12 @@ export interface DocumentInfo {
   summary: string;
   suggestedQuestions: string[];
   uploadedAt?: number;
-  indexingStatus?: 'queued' | 'processing' | 'ready' | 'error';
+  indexingStatus?: DocumentIndexingStatus;
   textIndexReady?: boolean;
   visualIndexReady?: boolean;
   visualIndexStatus?: 'queued' | 'processing' | 'ready' | 'error';
+  indexedChunks?: number;
+  ocrRequired?: boolean;
   indexingError?: string;
   visualIndexError?: string;
   base64?: string;

@@ -1,5 +1,6 @@
 package com.neuroquery.entity;
 
+import com.neuroquery.util.TextSanitizer;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -61,11 +62,13 @@ public class ChatConversation {
     if (createdAt == null) {
       createdAt = now;
     }
+    title = TextSanitizer.stripNullChars(title);
     updatedAt = now;
   }
 
   @PreUpdate
   void onUpdate() {
+    title = TextSanitizer.stripNullChars(title);
     updatedAt = Instant.now();
   }
 

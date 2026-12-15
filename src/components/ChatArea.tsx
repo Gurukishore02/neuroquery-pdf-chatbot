@@ -132,23 +132,27 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             role="status"
             className={`mx-auto max-w-4xl rounded-lg border px-3 py-2 text-xs ${
               !document.textIndexReady
-                ? document.indexingStatus === 'error'
+                ? document.indexingStatus === 'error' || document.ocrRequired || document.indexingStatus === 'ocr_required'
                   ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
                   : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
-                : document.visualIndexError
+                : document.visualIndexError || document.visualIndexStatus === 'error'
                   ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
                   : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
             }`}
           >
             {!document.textIndexReady
-              ? document.indexingStatus === 'error'
-                ? `Indexing failed: ${document.indexingError || 'Unknown error'}`
-                : 'Preparing document...'
-              : !document.visualIndexReady
-                ? document.visualIndexError
-                  ? `Document ready for chat · Visual indexing failed: ${document.visualIndexError}`
-                  : 'Document ready for chat · Visuals still processing'
-                : 'Document ready'}
+              ? document.ocrRequired || document.indexingStatus === 'ocr_required'
+                ? `OCR required: ${document.indexingError || 'No extractable text found. Scanned or image-only PDF requires OCR.'}`
+                : document.indexingStatus === 'error'
+                  ? `Indexing failed: ${document.indexingError || 'Unknown error'}`
+                  : document.indexingStatus === 'extracted'
+                    ? `Text extracted (${document.indexedChunks ?? 0} chunks) · Awaiting embeddings before Q&A is enabled.`
+                    : 'Preparing document...'
+              : document.visualIndexError || document.visualIndexStatus === 'error'
+                ? `Document ready for chat · Visual indexing failed: ${document.visualIndexError || 'Unknown error'}`
+                : document.visualIndexStatus === 'processing'
+                  ? 'Document ready for chat · Visuals still processing'
+                  : 'Document ready'}
           </div>
         )}
 
@@ -504,7 +508,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 document
                   ? document.textIndexReady
                     ? 'Ask a question about the document (e.g., What are the safety protocols?)...'
-                    : 'Preparing document...'
+                    : document.ocrRequired || document.indexingStatus === 'ocr_required'
+                      ? 'OCR required: this scanned PDF has no extractable text'
+                      : document.indexingStatus === 'extracted'
+                        ? 'Awaiting embeddings before chat is available'
+                        : document.indexingStatus === 'error'
+                          ? 'Indexing failed — retry indexing from the document list'
+                          : 'Preparing document...'
                   : 'Upload or select a PDF first to ask questions'
               }
               rows={1}

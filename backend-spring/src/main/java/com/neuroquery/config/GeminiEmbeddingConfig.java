@@ -36,10 +36,10 @@ public class GeminiEmbeddingConfig {
 
     @Override
     public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
-      String configuredKey =
-          context.getEnvironment().getProperty("spring.ai.google.genai.embedding.api-key");
-      if (StringUtils.hasText(configuredKey)) {
-        return true;
+      if (context.getEnvironment().containsProperty("spring.ai.google.genai.embedding.api-key")) {
+        String configuredKey =
+            context.getEnvironment().getProperty("spring.ai.google.genai.embedding.api-key");
+        return StringUtils.hasText(configuredKey);
       }
       String envKey = context.getEnvironment().getProperty("GEMINI_API_KEY");
       return StringUtils.hasText(envKey);

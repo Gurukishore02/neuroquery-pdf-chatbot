@@ -1,5 +1,6 @@
 package com.neuroquery.entity;
 
+import com.neuroquery.util.TextSanitizer;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -109,12 +110,24 @@ public class Document {
     if (suggestedQuestions == null) {
       suggestedQuestions = new ArrayList<>();
     }
+    sanitizeTextFields();
     updatedAt = now;
   }
 
   @PreUpdate
   void onUpdate() {
+    sanitizeTextFields();
     updatedAt = Instant.now();
+  }
+
+  private void sanitizeTextFields() {
+    name = TextSanitizer.stripNullChars(name);
+    summary = TextSanitizer.stripNullCharsOrEmpty(summary);
+    indexingError = TextSanitizer.stripNullChars(indexingError);
+    visualIndexError = TextSanitizer.stripNullChars(visualIndexError);
+    if (suggestedQuestions != null) {
+      suggestedQuestions = new ArrayList<>(TextSanitizer.sanitizeList(suggestedQuestions));
+    }
   }
 
   public UUID getId() {

@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 
 const rawBaseUrl = import.meta.env.VITE_API_BASE_URL;
 
@@ -9,15 +9,44 @@ export const apiClient = axios.create({
   baseURL: API_BASE_URL,
 });
 
+interface BackendErrorPayload {
+  status?: unknown;
+  error?: unknown;
+  message?: unknown;
+}
+
+function extractAxiosErrorMessage(error: AxiosError): string | null {
+  const data = error.response?.data as BackendErrorPayload | undefined;
+  const detailedMessage = typeof data?.message === 'string' ? data.message.trim() : '';
+  const errorLabel = typeof data?.error === 'string' ? data.error.trim() : '';
+
+  if (detailedMessage) {
+    return detailedMessage;
+  }
+  if (errorLabel) {
+    return errorLabel;
+  }
+
+  const httpStatus = error.response?.status;
+  if (typeof httpStatus === 'number') {
+    const statusText = error.response?.statusText?.trim();
+    return statusText
+      ? `Request failed with HTTP ${httpStatus} (${statusText}).`
+      : `Request failed with HTTP ${httpStatus}.`;
+  }
+
+  if (!error.response && error.code === 'ERR_NETWORK') {
+    return 'Network Error: Unable to reach the Spring Boot backend (ensure it is running on port 8080).';
+  }
+
+  return null;
+}
+
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
     if (axios.isAxiosError(error)) {
-      const data = error.response?.data as { error?: unknown; message?: unknown } | undefined;
-      const backendMessage =
-        (typeof data?.error === 'string' && data.error.trim()) ||
-        (typeof data?.message === 'string' && data.message.trim());
-
+      const backendMessage = extractAxiosErrorMessage(error);
       if (backendMessage) {
         error.message = backendMessage;
       }
@@ -28,12 +57,9 @@ apiClient.interceptors.response.use(
 
 export function getApiErrorMessage(error: unknown, fallbackMessage: string): string {
   if (axios.isAxiosError(error)) {
-    const data = error.response?.data as { error?: unknown; message?: unknown } | undefined;
-    if (typeof data?.error === 'string' && data.error.trim()) {
-      return data.error;
-    }
-    if (typeof data?.message === 'string' && data.message.trim()) {
-      return data.message;
+    const backendMessage = extractAxiosErrorMessage(error);
+    if (backendMessage) {
+      return backendMessage;
     }
   }
   if (error instanceof Error && error.message.trim()) {

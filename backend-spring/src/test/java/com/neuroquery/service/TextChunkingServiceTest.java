@@ -53,4 +53,20 @@ class TextChunkingServiceTest {
 
     assertTrue(chunks.isEmpty());
   }
+
+  @Test
+  void stripsNullCharactersFromChunksWhilePreservingUnicode() {
+    TextChunkingService service = new TextChunkingService(3000, 350, 10);
+
+    List<ChunkSegment> chunks =
+        service.chunkPages(
+            List.of(
+                new ExtractedPage(1, "\u0000\u0000", false),
+                new ExtractedPage(2, "Valid\u0000 text with café\u0000 €100", false)));
+
+    assertEquals(1, chunks.size());
+    assertEquals(2, chunks.get(0).pageNumber());
+    assertEquals("Valid text with café €100", chunks.get(0).content());
+    assertFalse(chunks.get(0).content().contains("\u0000"));
+  }
 }

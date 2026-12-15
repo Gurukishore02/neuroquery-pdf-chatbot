@@ -6,7 +6,7 @@ import { UploadModal } from './components/UploadModal.tsx';
 import { DocumentInfo, ChatMessage, SampleDocumentItem, RelatedVisual } from './types.ts';
 import { base64ToBlobUrl } from './utils/formatters.ts';
 import { getApiErrorMessage } from './services/api.ts';
-import { documentService, DocumentStatusResponse } from './services/documentService.ts';
+import { documentService } from './services/documentService.ts';
 import { chatService } from './services/chatService.ts';
 
 export default function App() {
@@ -58,6 +58,8 @@ export default function App() {
           textIndexReady: data.textIndexReady,
           visualIndexReady: data.visualIndexReady,
           visualIndexStatus: data.visualIndexStatus,
+          indexedChunks: data.indexedChunks,
+          ocrRequired: data.ocrRequired,
           indexingError: data.indexingError,
           visualIndexError: data.visualIndexError,
           blobUrl: data.base64 ? base64ToBlobUrl(data.base64) : undefined,
@@ -71,15 +73,13 @@ export default function App() {
       setIsPdfPanelOpen(true);
       setIsUploadModalOpen(false);
 
-      // Load persistent chat history from Supabase / backend API
+      // Synchronize chat history from backend API (including empty arrays)
       try {
         const serverMessages = await chatService.getChatHistory(documentId);
-        if (serverMessages.length > 0) {
-          setConversations((previous) => ({
-            ...previous,
-            [documentId]: serverMessages,
-          }));
-        }
+        setConversations((previous) => ({
+          ...previous,
+          [documentId]: serverMessages,
+        }));
       } catch (chatErr) {
         console.warn('Could not load chat history from server:', chatErr);
       }
@@ -143,82 +143,30 @@ export default function App() {
     localStorage.setItem('neuroquery-conversations', JSON.stringify(conversations));
   }, [conversations]);
 
-  useEffect(() => {
-    const needsStatusPolling = (item: DocumentInfo) => {
-      if (!item.textIndexReady) return item.indexingStatus !== 'error';
-      return !item.visualIndexReady && item.visualIndexStatus !== 'error';
-    };
-    if (!documents.some(needsStatusPolling)) return;
-    let requestInProgress = false;
-    const refreshIndexingStatus = async () => {
-      if (requestInProgress) return;
-      requestInProgress = true;
-      try {
-        const pendingDocuments = documents.filter(needsStatusPolling);
-        const statuses = await Promise.all(
-          pendingDocuments.map((item) => documentService.getDocumentStatus(item.id).catch(() => null)),
-        );
-        const statusById = new Map(
-          statuses
-            .filter((status): status is DocumentStatusResponse => status !== null)
-            .map((status) => [status.documentId, status]),
-        );
-        setDocuments((previous) => {
-          let changed = false;
-          const refreshed = previous.map((item) => {
-            const status = statusById.get(item.id);
-            if (!status) return item;
-            if (item.indexingStatus === status.status
-              && item.textIndexReady === status.textIndexReady
-              && item.visualIndexReady === status.visualIndexReady
-              && item.visualIndexStatus === status.visualIndexStatus
-              && item.indexingError === status.error
-              && item.visualIndexError === status.visualIndexError) return item;
-            changed = true;
-            return {
-              ...item,
-              indexingStatus: status.status,
-              textIndexReady: status.textIndexReady,
-              visualIndexReady: status.visualIndexReady,
-              visualIndexStatus: status.visualIndexStatus,
-              indexingError: status.error,
-              visualIndexError: status.visualIndexError,
-            };
-          });
-          return changed ? refreshed : previous;
-        });
-      } catch (err) {
-        console.error('Failed to refresh document indexing status:', err);
-      } finally {
-        requestInProgress = false;
-      }
-    };
-    const timer = window.setInterval(() => { void refreshIndexingStatus(); }, 1500);
-    return () => window.clearInterval(timer);
-  }, [documents]);
-
   // Upload custom user PDF and append it to the existing library.
   const handleUploadCustomFile = async (file: File) => {
     setIsAnalyzingDoc(true);
-    setLoadingMessage(`Uploading ${file.name} and extracting text locally...`);
+    setLoadingMessage(`Uploading ${file.name} and indexing text...`);
 
     try {
-      const analyzed = await documentService.analyzeDocument(file);
+      const analyzed = await documentService.uploadDocument(file);
       const blobUrl = URL.createObjectURL(file);
 
       const newDocument: DocumentInfo = {
         id: analyzed.id,
-        name: file.name,
+        name: analyzed.name || file.name,
         size: analyzed.size || file.size,
         pageCount: analyzed.pageCount ?? 0,
         summary: analyzed.summary || '',
         suggestedQuestions: analyzed.suggestedQuestions || [],
         blobUrl,
         uploadedAt: analyzed.uploadedAt || Date.now(),
-        indexingStatus: analyzed.indexingStatus || 'processing',
-        textIndexReady: analyzed.textIndexReady || false,
-        visualIndexReady: analyzed.visualIndexReady || false,
+        indexingStatus: analyzed.indexingStatus || 'ready',
+        textIndexReady: analyzed.textIndexReady ?? false,
+        visualIndexReady: analyzed.visualIndexReady ?? false,
         visualIndexStatus: analyzed.visualIndexStatus || 'queued',
+        indexedChunks: analyzed.indexedChunks,
+        ocrRequired: analyzed.ocrRequired,
         indexingError: analyzed.indexingError,
         visualIndexError: analyzed.visualIndexError,
       };
@@ -240,14 +188,36 @@ export default function App() {
   };
 
   const handleRetryIndexing = async (documentId: string) => {
+    let updated: DocumentInfo;
     try {
-      await documentService.reindexDocument(documentId);
+      updated = await documentService.reindexDocument(documentId);
     } catch (err) {
       throw new Error(getApiErrorMessage(err, 'Could not retry document indexing.'));
     }
-    setDocuments((previous) => previous.map((item) => item.id === documentId
-      ? { ...item, indexingStatus: 'queued', textIndexReady: false, visualIndexReady: false, visualIndexStatus: 'queued', indexedChunks: 0 }
-      : item));
+    setDocuments((previous) =>
+      previous.map((item) =>
+        item.id === documentId
+          ? {
+              ...item,
+              name: updated.name || item.name,
+              size: updated.size ?? item.size,
+              pageCount: updated.pageCount ?? item.pageCount,
+              summary: updated.summary ?? item.summary,
+              suggestedQuestions: updated.suggestedQuestions ?? item.suggestedQuestions,
+              uploadedAt: updated.uploadedAt ?? item.uploadedAt,
+              indexingStatus: updated.indexingStatus,
+              textIndexReady: updated.textIndexReady,
+              visualIndexReady: updated.visualIndexReady,
+              visualIndexStatus: updated.visualIndexStatus,
+              indexedChunks: updated.indexedChunks,
+              ocrRequired: updated.ocrRequired,
+              indexingError: updated.indexingError,
+              visualIndexError: updated.visualIndexError,
+              blobUrl: item.blobUrl || (updated.base64 ? base64ToBlobUrl(updated.base64) : undefined),
+            }
+          : item,
+      ),
+    );
   };
 
   // 4. Send question to Gemini PDF QA endpoint

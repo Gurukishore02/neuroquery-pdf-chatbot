@@ -16,7 +16,7 @@ class GeminiEmbeddingConfigTest {
   @Test
   void skipsEmbeddingModelBeanWhenApiKeyIsMissingWithoutFailingStartup() {
     contextRunner
-        .withPropertyValues("spring.ai.google.genai.embedding.api-key=")
+        .withPropertyValues("spring.ai.google.genai.embedding.api-key=", "GEMINI_API_KEY=")
         .run(
             context -> {
               assertThat(context).hasNotFailed();

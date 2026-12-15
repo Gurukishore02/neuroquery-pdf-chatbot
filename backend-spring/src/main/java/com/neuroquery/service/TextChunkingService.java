@@ -2,6 +2,7 @@ package com.neuroquery.service;
 
 import com.neuroquery.dto.ChunkSegment;
 import com.neuroquery.dto.ExtractedPage;
+import com.neuroquery.util.TextSanitizer;
 import java.util.ArrayList;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
@@ -47,7 +48,8 @@ public class TextChunkingService {
       if (page == null || page.text() == null) {
         continue;
       }
-      String normalized = page.text().replaceAll("\\s+", " ").trim();
+      String normalized =
+          TextSanitizer.stripNullCharsOrEmpty(page.text()).replaceAll("\\s+", " ").trim();
       if (normalized.isEmpty()) {
         continue;
       }

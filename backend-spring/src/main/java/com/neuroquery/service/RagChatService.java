@@ -17,6 +17,7 @@ import com.neuroquery.repository.ChatConversationRepository;
 import com.neuroquery.repository.ChatMessageRepository;
 import com.neuroquery.repository.DocumentRepository;
 import com.neuroquery.repository.UserRepository;
+import com.neuroquery.util.TextSanitizer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -559,24 +560,25 @@ public class RagChatService {
                   ChatConversation created = new ChatConversation();
                   managedDocument.addConversation(created);
                   created.setUser(owner);
-                  created.setTitle(managedDocument.getName());
+                  created.setTitle(TextSanitizer.stripNullChars(managedDocument.getName()));
                   return conversationRepository.saveAndFlush(created);
                 });
 
     ChatMessage userMsg = new ChatMessage();
     userMsg.setRole("user");
-    userMsg.setContent(question);
+    userMsg.setContent(TextSanitizer.stripNullCharsOrEmpty(question));
     conversation.addMessage(userMsg);
     messageRepository.saveAndFlush(userMsg);
 
     ChatMessage assistantMsg = new ChatMessage();
     assistantMsg.setRole("assistant");
-    assistantMsg.setContent(answer.answer());
+    assistantMsg.setContent(TextSanitizer.stripNullCharsOrEmpty(answer.answer()));
     assistantMsg.setPageNumbers(new ArrayList<>(answer.pageNumbers()));
-    assistantMsg.setRelevantExcerpt(answer.relevantExcerpt());
+    assistantMsg.setRelevantExcerpt(TextSanitizer.stripNullCharsOrEmpty(answer.relevantExcerpt()));
     assistantMsg.setFoundInDocument(answer.isFoundInDocument());
-    assistantMsg.setTopic(answer.topic());
-    assistantMsg.setSuggestedFollowUps(new ArrayList<>(answer.suggestedFollowUps()));
+    assistantMsg.setTopic(TextSanitizer.stripNullCharsOrEmpty(answer.topic()));
+    assistantMsg.setSuggestedFollowUps(
+        new ArrayList<>(TextSanitizer.sanitizeList(answer.suggestedFollowUps())));
     conversation.addMessage(assistantMsg);
     messageRepository.saveAndFlush(assistantMsg);
   }

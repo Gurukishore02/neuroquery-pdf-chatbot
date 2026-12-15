@@ -15,7 +15,7 @@ class GeminiChatConfigTest {
   @Test
   void skipsChatModelBeanWhenApiKeyIsMissingWithoutFailingStartup() {
     contextRunner
-        .withPropertyValues("spring.ai.google.genai.api-key=")
+        .withPropertyValues("spring.ai.google.genai.api-key=", "GEMINI_API_KEY=")
         .run(
             context -> {
               assertThat(context).hasNotFailed();
