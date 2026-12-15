@@ -3,12 +3,30 @@ import { Navbar } from './components/Navbar.tsx';
 import { ChatArea } from './components/ChatArea.tsx';
 import { PdfViewer } from './components/PdfViewer.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
-import { DocumentInfo, ChatMessage, SampleDocumentItem } from './types.ts';
+import { DocumentInfo, ChatMessage, SampleDocumentItem, RelatedVisual } from './types.ts';
 import { base64ToBlobUrl } from './utils/formatters.ts';
+import { getApiErrorMessage } from './services/api.ts';
+import { documentService } from './services/documentService.ts';
+import { chatService } from './services/chatService.ts';
 
 export default function App() {
-  const [document, setDocument] = useState<DocumentInfo | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [documents, setDocuments] = useState<DocumentInfo[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('neuroquery-documents') || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(() => localStorage.getItem('neuroquery-selected-document'));
+  const [conversations, setConversations] = useState<Record<string, ChatMessage[]>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('neuroquery-conversations') || '{}');
+    } catch {
+      return {};
+    }
+  });
+  const document = documents.find((item) => item.id === selectedDocumentId) || null;
+  const messages = document ? conversations[document.id] || [] : [];
   const [samples, setSamples] = useState<SampleDocumentItem[]>([]);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -19,55 +37,54 @@ export default function App() {
   const [highlightExcerpt, setHighlightExcerpt] = useState<string | null>(null);
   const [isPdfPanelOpen, setIsPdfPanelOpen] = useState(true);
 
-  // 1. Fetch available sample documents on mount
-  useEffect(() => {
-    async function loadSamples() {
-      try {
-        const res = await fetch('/api/samples');
-        if (res.ok) {
-          const data = await res.json();
-          if (data.samples && data.samples.length > 0) {
-            setSamples(data.samples);
-            // Pre-load the first sample so the app is immediately testable
-            await selectSample(data.samples[0].id, false);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to load sample documents:', err);
-      }
-    }
-    loadSamples();
-  }, []);
-
-  // 2. Select a sample document
-  const selectSample = async (sampleId: string, openModalOnFail = true) => {
+  const selectDocument = async (documentId: string, openModalOnFail = true) => {
     try {
       setIsAnalyzingDoc(true);
-      setLoadingMessage('Loading sample PDF document...');
-      const res = await fetch(`/api/documents/${sampleId}`);
-      if (!res.ok) throw new Error('Could not load sample document');
+      setLoadingMessage('Loading PDF document...');
+      const existing = documents.find((item) => item.id === documentId);
+      let selected = existing;
+      if (!selected?.blobUrl) {
+        const data = await documentService.getDocument(documentId);
+        selected = {
+          ...existing,
+          id: data.id,
+          name: data.name,
+          size: data.size,
+          pageCount: data.pageCount,
+          summary: data.summary,
+          suggestedQuestions: data.suggestedQuestions,
+          uploadedAt: data.uploadedAt,
+          indexingStatus: data.indexingStatus,
+          textIndexReady: data.textIndexReady,
+          visualIndexReady: data.visualIndexReady,
+          visualIndexStatus: data.visualIndexStatus,
+          indexedChunks: data.indexedChunks,
+          ocrRequired: data.ocrRequired,
+          indexingError: data.indexingError,
+          visualIndexError: data.visualIndexError,
+          blobUrl: data.base64 ? base64ToBlobUrl(data.base64) : undefined,
+        };
+        setDocuments((previous) => previous.map((item) => item.id === documentId ? selected! : item));
+      }
 
-      const data = await res.json();
-      const blobUrl = base64ToBlobUrl(data.base64);
-
-      setDocument({
-        id: data.id,
-        name: data.name,
-        size: data.size,
-        pageCount: data.pageCount,
-        summary: data.summary,
-        suggestedQuestions: data.suggestedQuestions,
-        base64: data.base64,
-        blobUrl,
-      });
-
-      setMessages([]);
+      setSelectedDocumentId(documentId);
       setTargetPage(1);
       setHighlightExcerpt(null);
       setIsPdfPanelOpen(true);
       setIsUploadModalOpen(false);
+
+      // Synchronize chat history from backend API (including empty arrays)
+      try {
+        const serverMessages = await chatService.getChatHistory(documentId);
+        setConversations((previous) => ({
+          ...previous,
+          [documentId]: serverMessages,
+        }));
+      } catch (chatErr) {
+        console.warn('Could not load chat history from server:', chatErr);
+      }
     } catch (err) {
-      console.error('Error selecting sample:', err);
+      console.error('Error selecting document:', err);
       if (openModalOnFail) setIsUploadModalOpen(true);
     } finally {
       setIsAnalyzingDoc(false);
@@ -75,50 +92,87 @@ export default function App() {
     }
   };
 
-  // 3. Upload custom user PDF
+  const selectSample = (sampleId: string) => selectDocument(sampleId);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadLibrary() {
+      try {
+        const [documentsResult, samplesResult] = await Promise.allSettled([
+          documentService.getDocuments(),
+          documentService.getSamples(),
+        ]);
+        const availableDocuments = documentsResult.status === 'fulfilled' ? documentsResult.value : [];
+        if (samplesResult.status === 'fulfilled' && !cancelled) {
+          setSamples(samplesResult.value);
+        }
+        if (cancelled) return;
+
+        let storedDocuments: DocumentInfo[] = [];
+        try {
+          storedDocuments = JSON.parse(localStorage.getItem('neuroquery-documents') || '[]');
+        } catch {
+          storedDocuments = [];
+        }
+        const storedById = new Map(storedDocuments.map((item) => [item.id, item]));
+        const library = availableDocuments.map((item) => ({ ...storedById.get(item.id), ...item }));
+        setDocuments(library);
+
+        const storedSelection = localStorage.getItem('neuroquery-selected-document');
+        const nextDocumentId = library.some((item) => item.id === storedSelection)
+          ? storedSelection
+          : library[0]?.id || null;
+        if (nextDocumentId) await selectDocument(nextDocumentId, false);
+      } catch (err) {
+        console.error('Failed to load document library:', err);
+      }
+    }
+    loadLibrary();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('neuroquery-documents', JSON.stringify(documents.map(({ blobUrl: _blobUrl, base64: _base64, ...item }) => item)));
+  }, [documents]);
+
+  useEffect(() => {
+    localStorage.setItem('neuroquery-selected-document', selectedDocumentId || '');
+  }, [selectedDocumentId]);
+
+  useEffect(() => {
+    localStorage.setItem('neuroquery-conversations', JSON.stringify(conversations));
+  }, [conversations]);
+
+  // Upload custom user PDF and append it to the existing library.
   const handleUploadCustomFile = async (file: File) => {
     setIsAnalyzingDoc(true);
-    setLoadingMessage(`Analyzing ${file.name} with Gemini AI...`);
+    setLoadingMessage(`Uploading ${file.name} and indexing text...`);
 
     try {
-      const reader = new FileReader();
-      const base64Promise = new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = (err) => reject(err);
-      });
-      reader.readAsDataURL(file);
-      const dataUrl = await base64Promise;
-
-      const res = await fetch('/api/documents/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: file.name,
-          base64: dataUrl,
-          size: file.size,
-        }),
-      });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Failed to analyze PDF file.');
-      }
-
-      const analyzed = await res.json();
+      const analyzed = await documentService.uploadDocument(file);
       const blobUrl = URL.createObjectURL(file);
 
-      setDocument({
+      const newDocument: DocumentInfo = {
         id: analyzed.id,
         name: analyzed.name || file.name,
         size: analyzed.size || file.size,
-        pageCount: analyzed.pageCount || 1,
+        pageCount: analyzed.pageCount ?? 0,
         summary: analyzed.summary || '',
         suggestedQuestions: analyzed.suggestedQuestions || [],
-        base64: dataUrl,
         blobUrl,
-      });
+        uploadedAt: analyzed.uploadedAt || Date.now(),
+        indexingStatus: analyzed.indexingStatus || 'ready',
+        textIndexReady: analyzed.textIndexReady ?? false,
+        visualIndexReady: analyzed.visualIndexReady ?? false,
+        visualIndexStatus: analyzed.visualIndexStatus || 'queued',
+        indexedChunks: analyzed.indexedChunks,
+        ocrRequired: analyzed.ocrRequired,
+        indexingError: analyzed.indexingError,
+        visualIndexError: analyzed.visualIndexError,
+      };
 
-      setMessages([]);
+      setDocuments((previous) => [...previous.filter((item) => item.id !== newDocument.id), newDocument]);
+      setSelectedDocumentId(newDocument.id);
       setTargetPage(1);
       setHighlightExcerpt(null);
       setIsPdfPanelOpen(true);
@@ -133,9 +187,44 @@ export default function App() {
     }
   };
 
+  const handleRetryIndexing = async (documentId: string) => {
+    let updated: DocumentInfo;
+    try {
+      updated = await documentService.reindexDocument(documentId);
+    } catch (err) {
+      throw new Error(getApiErrorMessage(err, 'Could not retry document indexing.'));
+    }
+    setDocuments((previous) =>
+      previous.map((item) =>
+        item.id === documentId
+          ? {
+              ...item,
+              name: updated.name || item.name,
+              size: updated.size ?? item.size,
+              pageCount: updated.pageCount ?? item.pageCount,
+              summary: updated.summary ?? item.summary,
+              suggestedQuestions: updated.suggestedQuestions ?? item.suggestedQuestions,
+              uploadedAt: updated.uploadedAt ?? item.uploadedAt,
+              indexingStatus: updated.indexingStatus,
+              textIndexReady: updated.textIndexReady,
+              visualIndexReady: updated.visualIndexReady,
+              visualIndexStatus: updated.visualIndexStatus,
+              indexedChunks: updated.indexedChunks,
+              ocrRequired: updated.ocrRequired,
+              indexingError: updated.indexingError,
+              visualIndexError: updated.visualIndexError,
+              blobUrl: item.blobUrl || (updated.base64 ? base64ToBlobUrl(updated.base64) : undefined),
+            }
+          : item,
+      ),
+    );
+  };
+
   // 4. Send question to Gemini PDF QA endpoint
   const handleSendMessage = async (questionText: string) => {
-    if (!questionText.trim() || !document || isLoading) return;
+    if (!questionText.trim() || !document || !document.textIndexReady || isLoading) return;
+    const documentId = document.id;
+    const currentMessages = conversations[documentId] || [];
 
     const userMessage: ChatMessage = {
       id: `msg_${Date.now()}_u`,
@@ -144,29 +233,18 @@ export default function App() {
       timestamp: Date.now(),
     };
 
-    const newMessages = [...messages, userMessage];
-    setMessages(newMessages);
+    setConversations((previous) => ({
+      ...previous,
+      [documentId]: [...(previous[documentId] || []), userMessage],
+    }));
     setIsLoading(true);
 
     try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId: document.id,
-          documentBase64: document.base64,
-          documentName: document.name,
-          question: questionText.trim(),
-          history: messages.slice(-6), // Send last 6 turns for context
-        }),
+      const data = await chatService.sendMessage({
+        documentId,
+        question: questionText.trim(),
+        history: currentMessages.slice(-6).map(({ role, text }) => ({ role, text })),
       });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Server error while generating answer.');
-      }
-
-      const data = await res.json();
 
       const assistantMessage: ChatMessage = {
         id: `msg_${Date.now()}_a`,
@@ -177,10 +255,14 @@ export default function App() {
         isFoundInDocument: data.isFoundInDocument,
         topic: data.topic,
         suggestedFollowUps: data.suggestedFollowUps,
+        relatedVisuals: data.relatedVisuals as RelatedVisual[] | undefined,
         timestamp: Date.now(),
       };
 
-      setMessages((prev) => [...prev, assistantMessage]);
+      setConversations((previous) => ({
+        ...previous,
+        [documentId]: [...(previous[documentId] || []), assistantMessage],
+      }));
 
       // If the answer cited pages, highlight the first cited page
       if (data.pageNumbers && data.pageNumbers.length > 0) {
@@ -194,11 +276,14 @@ export default function App() {
       const errorMessage: ChatMessage = {
         id: `msg_${Date.now()}_err`,
         role: 'assistant',
-        text: `Sorry, an error occurred: ${err.message || 'Could not reach the AI service.'}. Please try asking again.`,
+        text: `Sorry, an error occurred: ${getApiErrorMessage(err, 'Could not reach the AI service.')}. Please try asking again.`,
         isError: true,
         timestamp: Date.now(),
       };
-      setMessages((prev) => [...prev, errorMessage]);
+      setConversations((previous) => ({
+        ...previous,
+        [documentId]: [...(previous[documentId] || []), errorMessage],
+      }));
     } finally {
       setIsLoading(false);
     }
@@ -218,9 +303,15 @@ export default function App() {
     }
   };
 
-  const handleClearChat = () => {
-    setMessages([]);
+  const handleClearChat = async () => {
+    if (!document) return;
+    setConversations((previous) => ({ ...previous, [document.id]: [] }));
     setHighlightExcerpt(null);
+    try {
+      await chatService.clearChatHistory(document.id);
+    } catch (clearErr) {
+      console.warn('Could not clear chat history on server:', clearErr);
+    }
   };
 
   const handleTogglePdfPanel = () => {
@@ -284,6 +375,10 @@ export default function App() {
         isOpen={isUploadModalOpen}
         onClose={() => setIsUploadModalOpen(false)}
         samples={samples}
+        documents={documents}
+        selectedDocumentId={selectedDocumentId}
+        onSelectDocument={selectDocument}
+        onRetryIndexing={handleRetryIndexing}
         onSelectSample={selectSample}
         onUploadCustomFile={handleUploadCustomFile}
         isLoading={isAnalyzingDoc}

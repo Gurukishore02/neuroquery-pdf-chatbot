@@ -1,3 +1,11 @@
+export type DocumentIndexingStatus =
+  | 'queued'
+  | 'processing'
+  | 'extracted'
+  | 'ocr_required'
+  | 'ready'
+  | 'error';
+
 export interface DocumentInfo {
   id: string;
   name: string;
@@ -5,8 +13,30 @@ export interface DocumentInfo {
   pageCount: number;
   summary: string;
   suggestedQuestions: string[];
+  uploadedAt?: number;
+  indexingStatus?: DocumentIndexingStatus;
+  textIndexReady?: boolean;
+  visualIndexReady?: boolean;
+  visualIndexStatus?: 'queued' | 'processing' | 'ready' | 'error';
+  indexedChunks?: number;
+  ocrRequired?: boolean;
+  indexingError?: string;
+  visualIndexError?: string;
   base64?: string;
   blobUrl?: string;
+}
+
+export type RelatedVisualType = 'image' | 'figure' | 'diagram' | 'chart' | 'graph' | 'table' | 'flowchart' | 'illustration' | 'map' | 'screenshot' | 'other';
+
+export interface RelatedVisual {
+  id: string;
+  documentId: string;
+  pageNumber: number;
+  type: RelatedVisualType;
+  title: string;
+  caption: string;
+  description: string;
+  imageData: string;
 }
 
 export interface ChatMessage {
@@ -18,6 +48,7 @@ export interface ChatMessage {
   isFoundInDocument?: boolean;
   topic?: string;
   suggestedFollowUps?: string[];
+  relatedVisuals?: RelatedVisual[];
   timestamp: number;
   isError?: boolean;
 }
