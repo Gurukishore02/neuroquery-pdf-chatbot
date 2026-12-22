@@ -1,99 +1,143 @@
 /**
  * Generates valid standard multi-page PDF documents for instant testing without external dependencies.
  */
+import zlib from 'zlib';
+import { barChart, flowDiagram, Canvas } from './chartImage.ts';
 
 function escapePdfText(str: string): string {
   return str.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 }
 
+function wrapText(text: string, maxChars: number): string[] {
+  const lines: string[] = [];
+  let current = '';
+  for (const word of text.split(/\s+/)) {
+    if (current && (current + ' ' + word).length > maxChars) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = current ? `${current} ${word}` : word;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+// Text colours (RGB 0-1) for the generated sample PDFs: a plain, professional grey scale.
+const PDF_COLORS = {
+  title: '0.094 0.094 0.106', // #18181b
+  subtitle: '0.247 0.247 0.275', // #3f3f46
+  meta: '0.443 0.443 0.478', // #71717a
+  heading: '0.094 0.094 0.106',
+  body: '0.247 0.247 0.275',
+};
+
 interface PdfPageContent {
   title: string;
   subtitle?: string;
   sections: { heading: string; body: string[] }[];
+  /** Optional raster figure (real embedded image) drawn below the text, with a caption. */
+  figure?: { canvas: Canvas; caption: string; widthPt?: number };
 }
 
+/** Builds a valid PDF (as base64) with Helvetica text and optional embedded RGB images. */
 export function createMinimalPdf(title: string, pages: PdfPageContent[]): string {
-  const objects: string[] = [];
+  const objects: (string | Buffer)[] = []; // index i holds object number i + 1
+  const reserve = () => objects.push('') ; // returns new object count == object number
+  const set = (num: number, body: string | Buffer) => (objects[num - 1] = body);
 
-  // Object 1: Catalog
-  objects.push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj`);
+  const catalogId = reserve();
+  const pagesId = reserve();
+  const fontId = reserve();
+  set(fontId, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
 
-  // Object 2: Pages
-  const pageObjectIds = pages.map((_, i) => `${3 + i * 2} 0 R`).join(' ');
-  objects.push(`2 0 obj\n<< /Type /Pages /Kids [${pageObjectIds}] /Count ${pages.length} >>\nendobj`);
-
-  // Object font: Font Helvetica
-  const fontObjId = 3 + pages.length * 2;
+  const pageIds: number[] = [];
 
   pages.forEach((page, index) => {
-    const pageObjId = 3 + index * 2;
-    const contentObjId = pageObjId + 1;
+    const pageId = reserve();
+    const contentId = reserve();
+    pageIds.push(pageId);
 
-    // Page object
-    objects.push(
-      `${pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${contentObjId} 0 R /Resources << /Font << /F1 ${fontObjId} 0 R >> >> >>\nendobj`
-    );
+    let y = 740;
+    const lines: string[] = ['BT', `${PDF_COLORS.title} rg`, '/F1 18 Tf', '50 740 Td', `(${escapePdfText(page.title)}) Tj`];
+    const move = (dy: number) => {
+      y += dy;
+      return `0 ${dy} Td`;
+    };
 
-    // Stream commands
-    const streamLines: string[] = [
-      'BT',
-      '/F1 18 Tf',
-      '50 740 Td',
-      `(${escapePdfText(page.title)}) Tj`,
-    ];
+    if (page.subtitle) lines.push(`${PDF_COLORS.subtitle} rg`, '/F1 12 Tf', move(-22), `(${escapePdfText(page.subtitle)}) Tj`);
+    lines.push(`${PDF_COLORS.meta} rg`, '/F1 9 Tf', move(-15), `(Page ${index + 1} of ${pages.length} - ${escapePdfText(title)}) Tj`);
 
-    if (page.subtitle) {
-      streamLines.push('/F1 12 Tf', '0 -22 Td', `(${escapePdfText(page.subtitle)}) Tj`);
+    let offset = -25;
+    page.sections.forEach((sec) => {
+      lines.push(`${PDF_COLORS.heading} rg`, '/F1 13 Tf', move(offset), `(${escapePdfText(sec.heading)}) Tj`);
+      offset = -18;
+      sec.body.forEach((para, pIdx) => {
+        // Wrap long paragraphs so they fit within the 612pt page width (Helvetica 10pt ≈ 95 chars per line).
+        wrapText(para, 95).forEach((line, lIdx) => {
+          lines.push(`${PDF_COLORS.body} rg`, '/F1 10 Tf', move(lIdx === 0 && pIdx > 0 ? -18 : offset), `(${escapePdfText(line)}) Tj`);
+          offset = -13;
+        });
+      });
+      offset = -26;
+    });
+    lines.push('ET');
+
+    let resources = `/Font << /F1 ${fontId} 0 R >>`;
+    if (page.figure) {
+      const { canvas, caption } = page.figure;
+      const imgId = reserve();
+      const pixels = zlib.deflateSync(canvas.data);
+      set(
+        imgId,
+        Buffer.concat([
+          Buffer.from(
+            `<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${pixels.length} >>\nstream\n`,
+            'latin1'
+          ),
+          pixels,
+          Buffer.from('\nendstream', 'latin1'),
+        ])
+      );
+      resources += ` /XObject << /Im1 ${imgId} 0 R >>`;
+
+      const w = Math.min(page.figure.widthPt ?? 460, 512);
+      const h = (w * canvas.height) / canvas.width;
+      const top = y - 30;
+      const x = 50;
+      lines.push('q', `${w.toFixed(2)} 0 0 ${h.toFixed(2)} ${x} ${(top - h).toFixed(2)} cm`, '/Im1 Do', 'Q');
+      lines.push('BT', `${PDF_COLORS.meta} rg`, '/F1 9 Tf', `1 0 0 1 ${x} ${(top - h - 16).toFixed(2)} Tm`, `(${escapePdfText(caption)}) Tj`, 'ET');
     }
 
-    streamLines.push('/F1 9 Tf', '0 -15 Td', `(Page ${index + 1} of ${pages.length} - ${escapePdfText(title)}) Tj`);
-
-    let currentOffset = -25;
-    page.sections.forEach((sec) => {
-      streamLines.push('/F1 13 Tf', `0 ${currentOffset} Td`, `(${escapePdfText(sec.heading)}) Tj`);
-      currentOffset = -18;
-      sec.body.forEach((para) => {
-        streamLines.push('/F1 10 Tf', `0 ${currentOffset} Td`, `(${escapePdfText(para)}) Tj`);
-        currentOffset = -14;
-      });
-      currentOffset = -22;
-    });
-
-    streamLines.push('ET');
-    const streamContent = streamLines.join('\n');
-    objects.push(
-      `${contentObjId} 0 obj\n<< /Length ${Buffer.byteLength(streamContent, 'utf-8')} >>\nstream\n${streamContent}\nendstream\nendobj`
-    );
+    const content = lines.join('\n');
+    set(contentId, `<< /Length ${Buffer.byteLength(content, 'latin1')} >>\nstream\n${content}\nendstream`);
+    set(pageId, `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 612 792] /Contents ${contentId} 0 R /Resources << ${resources} >> >>`);
   });
 
-  // Font object
-  objects.push(`${fontObjId} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj`);
+  set(catalogId, `<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
+  set(pagesId, `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>`);
 
-  // Assemble full PDF
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [0];
-
-  objects.forEach((obj, idx) => {
-    offsets.push(Buffer.byteLength(pdf, 'utf-8'));
-    pdf += obj + '\n';
+  // Assemble with byte-accurate xref offsets (binary image streams included).
+  const chunks: Buffer[] = [Buffer.from('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n', 'latin1')];
+  let length = chunks[0].length;
+  const offsets: number[] = [];
+  objects.forEach((body, i) => {
+    offsets.push(length);
+    const chunk = Buffer.concat([
+      Buffer.from(`${i + 1} 0 obj\n`, 'latin1'),
+      typeof body === 'string' ? Buffer.from(body, 'latin1') : body,
+      Buffer.from('\nendobj\n', 'latin1'),
+    ]);
+    chunks.push(chunk);
+    length += chunk.length;
   });
 
-  const xrefOffset = Buffer.byteLength(pdf, 'utf-8');
-  pdf += 'xref\n';
-  pdf += `0 ${objects.length + 1}\n`;
-  pdf += '0000000000 65535 f \n';
-  for (let i = 1; i <= objects.length; i++) {
-    const off = offsets[i].toString().padStart(10, '0');
-    pdf += `${off} 00000 n \n`;
-  }
+  let trailer = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) trailer += `${off.toString().padStart(10, '0')} 00000 n \n`;
+  trailer += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${length}\n%%EOF`;
+  chunks.push(Buffer.from(trailer, 'latin1'));
 
-  pdf += 'trailer\n';
-  pdf += `<< /Size ${objects.length + 1} /Root 1 0 R >>\n`;
-  pdf += 'startxref\n';
-  pdf += `${xrefOffset}\n`;
-  pdf += '%%EOF';
-
-  return Buffer.from(pdf, 'utf-8').toString('base64');
+  return Buffer.concat(chunks).toString('base64');
 }
 
 export interface SampleDoc {
@@ -123,6 +167,14 @@ export const SAMPLE_DOCUMENTS: SampleDoc[] = [
       {
         title: 'EcoGrid Clean Energy Report 2026',
         subtitle: 'Executive Summary & Global Generation Overview',
+        figure: {
+          canvas: barChart('RENEWABLE CAPACITY ADDED IN 2025', 'GW', [
+            { label: 'SOLAR PV', value: 24.5, color: [236, 72, 153] },
+            { label: 'WIND', value: 18.3, color: [59, 130, 246] },
+            { label: 'TOTAL', value: 42.8, color: [139, 92, 246] },
+          ]),
+          caption: 'Figure 1: Renewable generation capacity added in fiscal year 2025, by source (gigawatts).',
+        },
         sections: [
           {
             heading: '1. Executive Summary',
@@ -248,6 +300,16 @@ export const SAMPLE_DOCUMENTS: SampleDoc[] = [
       {
         title: 'AeroX-900 Heavy-Lift UAV Manual',
         subtitle: 'Fail-Safe Systems & Emergency Procedures',
+        figure: {
+          canvas: flowDiagram('AUTOMATIC RETURN-TO-LAUNCH (RTL) SEQUENCE', [
+            { label: 'SIGNAL LOST OR LOW BATTERY', color: [236, 72, 153] },
+            { label: 'CLIMB TO 60 M AGL', color: [249, 115, 22] },
+            { label: 'FLY DIRECT TO HOME POINT', color: [59, 130, 246] },
+            { label: 'DESCEND AND LAND', color: [16, 185, 129] },
+          ]),
+          caption: 'Figure 2: Automated Return-To-Launch failsafe sequence.',
+          widthPt: 500,
+        },
         sections: [
           {
             heading: '3. Return-To-Launch (RTL) Automated Triggers',

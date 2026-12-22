@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# App data: SQLite database and uploaded PDFs
+data/

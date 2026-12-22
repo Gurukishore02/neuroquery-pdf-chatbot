@@ -1,108 +1,88 @@
 import React from 'react';
 
-interface MarkdownViewProps {
-  content: string;
-  className?: string;
-}
-
-export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, className = '' }) => {
+/** Minimal, safe markdown: paragraphs, headings, bullet/numbered lists, **bold**, *italic* and `code`. */
+export const MarkdownView: React.FC<{ content: string; className?: string }> = ({ content, className = '' }) => {
   if (!content) return null;
 
-  // Split into paragraphs / lines
-  const lines = content.split('\n');
+  const blocks: React.ReactNode[] = [];
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  let list: { ordered: boolean; items: string[] } | null = null;
 
-  return (
-    <div className={`space-y-2 text-sm md:text-base leading-relaxed text-slate-800 dark:text-slate-100 ${className}`}>
-      {lines.map((line, idx) => {
-        const trimmed = line.trim();
+  const flushList = () => {
+    if (!list) return;
+    const Tag = list.ordered ? 'ol' : 'ul';
+    blocks.push(
+      <Tag
+        key={`l${blocks.length}`}
+        className={`space-y-1 pl-5 ${list.ordered ? 'list-decimal marker:text-zinc-400' : 'list-disc marker:text-zinc-400'}`}
+      >
+        {list.items.map((item, i) => (
+          <li key={i} className="pl-1">
+            {inline(item)}
+          </li>
+        ))}
+      </Tag>
+    );
+    list = null;
+  };
 
-        if (!trimmed) {
-          return <div key={idx} className="h-1" />;
-        }
+  for (const line of lines) {
+    const t = line.trim();
+    const bullet = t.match(/^[-*•]\s+(.*)$/);
+    const numbered = t.match(/^\d+[.)]\s+(.*)$/);
 
-        // Bullet point
-        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-          const itemText = trimmed.substring(2);
-          return (
-            <div key={idx} className="flex items-start gap-2 pl-2">
-              <span className="inline-block w-1.5 h-1.5 rounded-full bg-indigo-500 mt-2 flex-shrink-0" />
-              <span>{renderFormattedText(itemText)}</span>
-            </div>
-          );
-        }
+    if (bullet || numbered) {
+      const ordered = !!numbered;
+      if (list && list.ordered !== ordered) flushList();
+      if (!list) list = { ordered, items: [] };
+      list.items.push((bullet ?? numbered)![1]);
+      continue;
+    }
+    flushList();
+    if (!t) continue;
 
-        // Numbered list
-        const numMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
-        if (numMatch) {
-          return (
-            <div key={idx} className="flex items-start gap-2 pl-2">
-              <span className="font-semibold text-indigo-600 dark:text-indigo-400 min-w-5 flex-shrink-0">
-                {numMatch[1]}.
-              </span>
-              <span>{renderFormattedText(numMatch[2])}</span>
-            </div>
-          );
-        }
+    const heading = t.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) {
+      blocks.push(
+        <p key={`h${blocks.length}`} className="pt-1 font-semibold text-zinc-900 dark:text-white">
+          {inline(heading[2])}
+        </p>
+      );
+    } else {
+      blocks.push(<p key={`p${blocks.length}`}>{inline(t)}</p>);
+    }
+  }
+  flushList();
 
-        // Heading 3
-        if (trimmed.startsWith('### ')) {
-          return (
-            <h4 key={idx} className="font-bold text-base text-slate-900 dark:text-white pt-1">
-              {renderFormattedText(trimmed.substring(4))}
-            </h4>
-          );
-        }
-
-        // Heading 2
-        if (trimmed.startsWith('## ')) {
-          return (
-            <h3 key={idx} className="font-bold text-lg text-slate-900 dark:text-white pt-1 border-b border-slate-200 dark:border-slate-800 pb-1">
-              {renderFormattedText(trimmed.substring(3))}
-            </h3>
-          );
-        }
-
-        // Regular paragraph
-        return <p key={idx}>{renderFormattedText(trimmed)}</p>;
-      })}
-    </div>
-  );
+  return <div className={`space-y-2.5 text-[15px] leading-7 ${className}`}>{blocks}</div>;
 };
 
-function renderFormattedText(text: string): React.ReactNode {
-  // Parse bold **text** and inline code `code`
+function inline(text: string): React.ReactNode {
   const parts: React.ReactNode[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  const regex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
 
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.substring(lastIndex, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith('**') && token.endsWith('**')) {
+  while ((m = regex.exec(text)) !== null) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('**')) {
       parts.push(
-        <strong key={match.index} className="font-semibold text-slate-900 dark:text-white">
-          {token.slice(2, -2)}
+        <strong key={m.index} className="font-semibold text-zinc-900 dark:text-white">
+          {tok.slice(2, -2)}
         </strong>
       );
-    } else if (token.startsWith('`') && token.endsWith('`')) {
+    } else if (tok.startsWith('`')) {
       parts.push(
-        <code
-          key={match.index}
-          className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-xs text-indigo-600 dark:text-indigo-300 font-medium"
-        >
-          {token.slice(1, -1)}
+        <code key={m.index} className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[0.85em] dark:bg-zinc-800">
+          {tok.slice(1, -1)}
         </code>
       );
+    } else {
+      parts.push(<em key={m.index}>{tok.slice(1, -1)}</em>);
     }
-    lastIndex = regex.lastIndex;
+    last = regex.lastIndex;
   }
-
-  if (lastIndex < text.length) {
-    parts.push(text.substring(lastIndex));
-  }
-
-  return parts.length > 0 ? parts : text;
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
 }

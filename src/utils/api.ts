@@ -1,0 +1,88 @@
+import type {
+  ChatMessage,
+  DashboardData,
+  DocumentInfo,
+  DocumentSummary,
+  HistoryItem,
+  SampleDocumentItem,
+  User,
+} from '../types.ts';
+import { getWebSearch } from './prefs.ts';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Fired when the server says the session is gone, so the app can return to the sign-in screen. */
+export const UNAUTHORIZED_EVENT = 'nq:unauthorized';
+
+export async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, { credentials: 'same-origin', ...init });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err;
+    throw new ApiError('Cannot reach the NeuroQuery server. Is it running?', 0, 'OFFLINE');
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    if (res.status === 401 && data?.code === 'UNAUTHENTICATED') window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new ApiError(data?.error || `Request failed (${res.status}).`, res.status, data?.code);
+  }
+  return data as T;
+}
+
+export const send = (method: string, body?: unknown, signal?: AbortSignal): RequestInit => ({
+  method,
+  headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+  body: body === undefined ? undefined : JSON.stringify(body),
+  signal,
+});
+
+export const api = {
+  // Public
+  health: () => request<{ status: string; hasApiKey: boolean }>('/api/health'),
+
+  // Auth
+  me: () => request<{ user: User | null }>('/api/auth/me'),
+  signup: (name: string, email: string, password: string) =>
+    request<{ user: User }>('/api/auth/signup', send('POST', { name, email, password })),
+  login: (email: string, password: string) => request<{ user: User }>('/api/auth/login', send('POST', { email, password })),
+  logout: () => request<{ ok: true }>('/api/auth/logout', send('POST')),
+
+  // Profile
+  updateProfile: (name: string) => request<{ user: User }>('/api/me', send('PATCH', { name })),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ ok: true }>('/api/me/password', send('POST', { currentPassword, newPassword })),
+  deleteAccount: (password: string) => request<{ ok: true }>('/api/me', send('DELETE', { password })),
+
+  // Dashboard + history
+  dashboard: () => request<DashboardData>('/api/dashboard'),
+  history: (q = '') => request<{ items: HistoryItem[] }>(`/api/history${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  clearHistory: () => request<{ ok: true }>('/api/history', send('DELETE')),
+
+  // Documents
+  samples: () => request<{ samples: SampleDocumentItem[] }>('/api/samples'),
+  documents: () => request<{ documents: DocumentSummary[] }>('/api/documents'),
+  openDocument: (id: string) =>
+    request<{ document: DocumentInfo; messages: ChatMessage[] }>(`/api/documents/${encodeURIComponent(id)}`),
+  upload: (name: string, base64: string) =>
+    request<{ document: DocumentInfo; warning?: string }>('/api/documents', send('POST', { name, base64 })),
+  renameDocument: (id: string, name: string) =>
+    request<{ ok: true }>(`/api/documents/${encodeURIComponent(id)}`, send('PATCH', { name })),
+  deleteDocument: (id: string) => request<{ ok: true }>(`/api/documents/${encodeURIComponent(id)}`, send('DELETE')),
+  clearChat: (id: string) => request<{ ok: true }>(`/api/documents/${encodeURIComponent(id)}/messages`, send('DELETE')),
+
+  // Chat
+  ask: (documentId: string, question: string, signal?: AbortSignal) =>
+    request<{ userMessage: ChatMessage; assistantMessage: ChatMessage }>(
+      '/api/chat',
+      send('POST', { documentId, question, webSearch: getWebSearch() }, signal)
+    ),
+};

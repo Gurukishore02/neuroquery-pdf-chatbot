@@ -1,295 +1,397 @@
-import React, { useState, useEffect } from 'react';
-import { Navbar } from './components/Navbar.tsx';
-import { ChatArea } from './components/ChatArea.tsx';
-import { PdfViewer } from './components/PdfViewer.tsx';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Loader2, Menu } from 'lucide-react';
+import { AuthScreen, Logo } from './components/AuthScreen.tsx';
+import { Sidebar } from './components/Sidebar.tsx';
+import { ChatView } from './components/ChatView.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
-import { DocumentInfo, ChatMessage, SampleDocumentItem } from './types.ts';
-import { base64ToBlobUrl } from './utils/formatters.ts';
+import { Toast, ToastState } from './components/Toast.tsx';
+import { DashboardPage } from './components/pages/DashboardPage.tsx';
+import { DocumentsPage } from './components/pages/DocumentsPage.tsx';
+import { LibraryPage } from './components/pages/LibraryPage.tsx';
+import { HistoryPage } from './components/pages/HistoryPage.tsx';
+import { ProfilePage } from './components/pages/ProfilePage.tsx';
+import { AdminOverviewPage } from './components/admin/AdminOverviewPage.tsx';
+import { AdminUsersPage } from './components/admin/AdminUsersPage.tsx';
+import { AdminDocumentsPage } from './components/admin/AdminDocumentsPage.tsx';
+import { AdminActivityPage } from './components/admin/AdminActivityPage.tsx';
+import type { ChatMessage, Citation, DocumentInfo, HealthStatus, User, FigureBox } from './types.ts';
+import { api, ApiError, UNAUTHORIZED_EVENT } from './utils/api.ts';
+import { readFileAsBase64, uploadKind } from './utils/formatters.ts';
+import { ADMIN_VIEWS, useHashRoute, View } from './utils/router.ts';
+import { useTheme } from './utils/useTheme.ts';
+
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const LAST_DOC_KEY = 'nq-last-doc';
+const tempId = (suffix: string) => `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${suffix}`;
 
 export default function App() {
-  const [document, setDocument] = useState<DocumentInfo | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [samples, setSamples] = useState<SampleDocumentItem[]>([]);
-  const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isAnalyzingDoc, setIsAnalyzingDoc] = useState(false);
-  const [loadingMessage, setLoadingMessage] = useState('');
-  const [activeView, setActiveView] = useState<'chat' | 'pdf'>('chat');
-  const [targetPage, setTargetPage] = useState<number | null>(null);
-  const [highlightExcerpt, setHighlightExcerpt] = useState<string | null>(null);
-  const [isPdfPanelOpen, setIsPdfPanelOpen] = useState(true);
+  const { theme, toggleTheme } = useTheme();
 
-  // 1. Fetch available sample documents on mount
+  // undefined = still checking the session; null = signed out.
+  const [user, setUser] = useState<User | null | undefined>(undefined);
+
   useEffect(() => {
-    async function loadSamples() {
-      try {
-        const res = await fetch('/api/samples');
-        if (res.ok) {
-          const data = await res.json();
-          if (data.samples && data.samples.length > 0) {
-            setSamples(data.samples);
-            // Pre-load the first sample so the app is immediately testable
-            await selectSample(data.samples[0].id, false);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to load sample documents:', err);
-      }
-    }
-    loadSamples();
+    api.me().then(
+      (r) => setUser(r.user),
+      () => setUser(null)
+    );
+    const onUnauthorized = () => setUser(null);
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
 
-  // 2. Select a sample document
-  const selectSample = async (sampleId: string, openModalOnFail = true) => {
+  if (user === undefined) {
+    return (
+      <div className="flex h-full items-center justify-center bg-zinc-50 dark:bg-zinc-950">
+        <Loader2 className="h-5 w-5 animate-spin text-zinc-400" aria-label="Loading" />
+      </div>
+    );
+  }
+
+  if (!user) return <AuthScreen onAuthenticated={setUser} />;
+
+  // Keyed by user id so every piece of state resets when a different user signs in.
+  return <Workspace key={user.id} user={user} onUserChange={setUser} onSignedOut={() => setUser(null)} theme={theme} onToggleTheme={toggleTheme} />;
+}
+
+interface WorkspaceProps {
+  user: User;
+  onUserChange: (u: User) => void;
+  onSignedOut: () => void;
+  theme: ReturnType<typeof useTheme>['theme'];
+  onToggleTheme: () => void;
+}
+
+function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: WorkspaceProps) {
+  const [route, navigate] = useHashRoute();
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+
+  const [doc, setDoc] = useState<DocumentInfo | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [isLoadingDoc, setIsLoadingDoc] = useState(false);
+  const [isAsking, setIsAsking] = useState(false);
+  const [citation, setCitation] = useState<Citation | null>(null);
+  const [isPdfOpen, setIsPdfOpen] = useState(true);
+  const [mobileView, setMobileView] = useState<'chat' | 'pdf'>('chat');
+
+  const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [uploadMessage, setUploadMessage] = useState<string | null>(null);
+  const [docsRefreshKey, setDocsRefreshKey] = useState(0);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const chatAbort = useRef<AbortController | null>(null);
+  const loadingDocId = useRef<string | null>(null);
+
+  const notify = useCallback((message: string, tone: ToastState['tone'] = 'info') => setToast({ message, tone, id: Date.now() }), []);
+
+  const refreshHealth = useCallback(() => {
+    api.health().then(
+      (h) => setHealth({ reachable: true, hasApiKey: h.hasApiKey }),
+      () => setHealth({ reachable: false, hasApiKey: false })
+    );
+  }, []);
+
+  useEffect(() => {
+    refreshHealth();
+    window.addEventListener('focus', refreshHealth);
+    return () => window.removeEventListener('focus', refreshHealth);
+  }, [refreshHealth]);
+
+  // Load a document (and its saved chat) from the server.
+  const loadDocument = useCallback(
+    async (id: string) => {
+      chatAbort.current?.abort();
+      setIsAsking(false);
+      loadingDocId.current = id;
+      setIsLoadingDoc(true);
+      try {
+        const r = await api.openDocument(id);
+        if (loadingDocId.current !== id) return; // a newer request won
+        setDoc(r.document);
+        setMessages(r.messages);
+        setCitation({ page: 1, nonce: Date.now() });
+        setMobileView('chat');
+        localStorage.setItem(LAST_DOC_KEY, id);
+      } catch (err: any) {
+        if (loadingDocId.current !== id) return;
+        if (err instanceof ApiError && err.status === 404) {
+          localStorage.removeItem(LAST_DOC_KEY);
+          notify('That document no longer exists.', 'warning');
+          navigate({ view: 'documents' });
+        } else notify(err.message || 'Could not open the document.', 'error');
+      } finally {
+        if (loadingDocId.current === id) setIsLoadingDoc(false);
+      }
+    },
+    [navigate, notify]
+  );
+
+  // The chat route drives which document is loaded (so refresh / back / links all work).
+  useEffect(() => {
+    if (route.view !== 'chat') return;
+    const id = route.docId ?? localStorage.getItem(LAST_DOC_KEY);
+    if (!id) return;
+    if (!route.docId) {
+      navigate({ view: 'chat', docId: id });
+      return;
+    }
+    if (doc?.id !== id && loadingDocId.current !== id) loadDocument(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.view, route.docId]);
+
+  // Non-admins who open an admin link are sent to their dashboard.
+  useEffect(() => {
+    if (ADMIN_VIEWS.includes(route.view) && user.role !== 'admin') navigate({ view: 'dashboard' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.view, user.role]);
+
+  const goTo = (view: View) => {
+    setIsMenuOpen(false);
+    navigate(view === 'chat' && doc ? { view, docId: doc.id } : { view });
+  };
+
+  const openDocument = (id: string) => {
+    setIsMenuOpen(false);
+    navigate({ view: 'chat', docId: id });
+  };
+
+  const uploadFile = async (file: File) => {
+    if (file.size > MAX_FILE_BYTES) throw new Error('This file is larger than the 50 MB limit.');
+    setUploadMessage(`Reading ${file.name}…`);
     try {
-      setIsAnalyzingDoc(true);
-      setLoadingMessage('Loading sample PDF document...');
-      const res = await fetch(`/api/documents/${sampleId}`);
-      if (!res.ok) throw new Error('Could not load sample document');
-
-      const data = await res.json();
-      const blobUrl = base64ToBlobUrl(data.base64);
-
-      setDocument({
-        id: data.id,
-        name: data.name,
-        size: data.size,
-        pageCount: data.pageCount,
-        summary: data.summary,
-        suggestedQuestions: data.suggestedQuestions,
-        base64: data.base64,
-        blobUrl,
-      });
-
-      setMessages([]);
-      setTargetPage(1);
-      setHighlightExcerpt(null);
-      setIsPdfPanelOpen(true);
-      setIsUploadModalOpen(false);
-    } catch (err) {
-      console.error('Error selecting sample:', err);
-      if (openModalOnFail) setIsUploadModalOpen(true);
+      const base64 = await readFileAsBase64(file);
+      const kind = uploadKind(file);
+      setUploadMessage(
+        kind === 'image'
+          ? `Reading the text in ${file.name}…`
+          : kind === 'docx' || kind === 'xlsx' || kind === 'pptx'
+          ? `Converting ${file.name} and analyzing it…`
+          : health?.hasApiKey
+          ? `Analyzing ${file.name} with AI…`
+          : `Uploading ${file.name}…`
+      );
+      const { document, warning } = await api.upload(file.name, base64);
+      setIsUploadOpen(false);
+      setDocsRefreshKey((k) => k + 1);
+      notify(warning ? `“${document.name}” uploaded. ${warning}` : `“${document.name}” uploaded.`, warning ? 'warning' : 'success');
+      openDocument(document.id);
     } finally {
-      setIsAnalyzingDoc(false);
-      setLoadingMessage('');
+      setUploadMessage(null);
     }
   };
 
-  // 3. Upload custom user PDF
-  const handleUploadCustomFile = async (file: File) => {
-    setIsAnalyzingDoc(true);
-    setLoadingMessage(`Analyzing ${file.name} with Gemini AI...`);
+  const ask = async (raw: string, retryOf?: ChatMessage) => {
+    const question = raw.trim();
+    if (!question || !doc || isAsking) return;
+    const docId = doc.id;
 
-    try {
-      const reader = new FileReader();
-      const base64Promise = new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = (err) => reject(err);
-      });
-      reader.readAsDataURL(file);
-      const dataUrl = await base64Promise;
-
-      const res = await fetch('/api/documents/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: file.name,
-          base64: dataUrl,
-          size: file.size,
-        }),
-      });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Failed to analyze PDF file.');
-      }
-
-      const analyzed = await res.json();
-      const blobUrl = URL.createObjectURL(file);
-
-      setDocument({
-        id: analyzed.id,
-        name: analyzed.name || file.name,
-        size: analyzed.size || file.size,
-        pageCount: analyzed.pageCount || 1,
-        summary: analyzed.summary || '',
-        suggestedQuestions: analyzed.suggestedQuestions || [],
-        base64: dataUrl,
-        blobUrl,
-      });
-
-      setMessages([]);
-      setTargetPage(1);
-      setHighlightExcerpt(null);
-      setIsPdfPanelOpen(true);
-      setIsUploadModalOpen(false);
-      setActiveView('chat');
-    } catch (err: any) {
-      console.error('Error uploading custom file:', err);
-      throw err;
-    } finally {
-      setIsAnalyzingDoc(false);
-      setLoadingMessage('');
-    }
-  };
-
-  // 4. Send question to Gemini PDF QA endpoint
-  const handleSendMessage = async (questionText: string) => {
-    if (!questionText.trim() || !document || isLoading) return;
-
-    const userMessage: ChatMessage = {
-      id: `msg_${Date.now()}_u`,
-      role: 'user',
-      text: questionText.trim(),
-      timestamp: Date.now(),
-    };
-
-    const newMessages = [...messages, userMessage];
-    setMessages(newMessages);
-    setIsLoading(true);
-
-    try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId: document.id,
-          documentBase64: document.base64,
-          documentName: document.name,
-          question: questionText.trim(),
-          history: messages.slice(-6), // Send last 6 turns for context
-        }),
-      });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || 'Server error while generating answer.');
-      }
-
-      const data = await res.json();
-
-      const assistantMessage: ChatMessage = {
-        id: `msg_${Date.now()}_a`,
-        role: 'assistant',
-        text: data.answer,
-        pageNumbers: data.pageNumbers,
-        relevantExcerpt: data.relevantExcerpt,
-        isFoundInDocument: data.isFoundInDocument,
-        topic: data.topic,
-        suggestedFollowUps: data.suggestedFollowUps,
-        timestamp: Date.now(),
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
-
-      // If the answer cited pages, highlight the first cited page
-      if (data.pageNumbers && data.pageNumbers.length > 0) {
-        setTargetPage(data.pageNumbers[0]);
-        if (data.relevantExcerpt) {
-          setHighlightExcerpt(data.relevantExcerpt);
+    // Optimistic question bubble; replaced by the saved copy from the server on success.
+    const pending: ChatMessage = { id: tempId('u'), role: 'user', text: question, timestamp: Date.now() };
+    setMessages((prev) => {
+      let base = prev;
+      if (retryOf) {
+        const idx = prev.findIndex((m) => m.id === retryOf.id);
+        if (idx >= 0) {
+          const start = idx > 0 && prev[idx - 1].role === 'user' ? idx - 1 : idx;
+          base = [...prev.slice(0, start), ...prev.slice(idx + 1)];
         }
       }
+      return [...base, pending];
+    });
+    setIsAsking(true);
+
+    const controller = new AbortController();
+    chatAbort.current = controller;
+    try {
+      const { userMessage, assistantMessage } = await api.ask(docId, question, controller.signal);
+      setMessages((prev) => [...prev.map((m) => (m.id === pending.id ? userMessage : m)), assistantMessage]);
+      if (assistantMessage.pageNumbers?.length) {
+        setCitation({ page: assistantMessage.pageNumbers[0], excerpt: assistantMessage.relevantExcerpt || undefined, nonce: Date.now() });
+      }
     } catch (err: any) {
-      console.error('Chat error:', err);
-      const errorMessage: ChatMessage = {
-        id: `msg_${Date.now()}_err`,
-        role: 'assistant',
-        text: `Sorry, an error occurred: ${err.message || 'Could not reach the AI service.'}. Please try asking again.`,
-        isError: true,
-        timestamp: Date.now(),
-      };
-      setMessages((prev) => [...prev, errorMessage]);
+      if (err?.name === 'AbortError') {
+        setMessages((prev) => prev.filter((m) => m.id !== pending.id));
+        return;
+      }
+      if (err instanceof ApiError && (err.code === 'NO_API_KEY' || err.code === 'OFFLINE')) refreshHealth();
+      // Errors are shown locally only (never saved), with a retry button.
+      setMessages((prev) => [
+        ...prev,
+        { id: tempId('err'), role: 'assistant', text: err?.message || 'Something went wrong while answering.', isError: true, retryQuestion: question, timestamp: Date.now() },
+      ]);
     } finally {
-      setIsLoading(false);
+      if (chatAbort.current === controller) {
+        chatAbort.current = null;
+        setIsAsking(false);
+      }
     }
   };
 
-  // 5. Jump to page from citation pill
-  const handlePageClick = (pageNumber: number, excerpt?: string) => {
-    setTargetPage(pageNumber);
-    if (excerpt) {
-      setHighlightExcerpt(excerpt);
-    }
-    // Auto open PDF panel if closed so user sees the page
-    setIsPdfPanelOpen(true);
-    // On small screens, switch to PDF view so the user sees the page
-    if (window.innerWidth < 1024) {
-      setActiveView('pdf');
+  const stopAsking = () => {
+    chatAbort.current?.abort();
+    chatAbort.current = null;
+    setIsAsking(false);
+  };
+
+  const clearChat = async () => {
+    if (!doc || !window.confirm('Clear this conversation? Its questions will also be removed from Recent Searches.')) return;
+    stopAsking();
+    try {
+      await api.clearChat(doc.id);
+      setMessages([]);
+      setCitation((c) => (c ? { ...c, excerpt: undefined } : c));
+    } catch (err: any) {
+      notify(err.message, 'error');
     }
   };
 
-  const handleClearChat = () => {
-    setMessages([]);
-    setHighlightExcerpt(null);
+  const jumpToPage = (page: number, excerpt?: string, box?: FigureBox) => {
+    setCitation({ page, excerpt, box, nonce: Date.now() });
+    setIsPdfOpen(true);
+    setMobileView('pdf');
   };
 
-  const handleTogglePdfPanel = () => {
-    setIsPdfPanelOpen((prev) => !prev);
+  const signOut = async () => {
+    try {
+      await api.logout();
+    } catch {
+      /* the session is dropped client-side regardless */
+    }
+    localStorage.removeItem(LAST_DOC_KEY);
+    window.location.hash = '';
+    onSignedOut();
   };
+
+  const onDocumentDeleted = (id: string) => {
+    if (localStorage.getItem(LAST_DOC_KEY) === id) localStorage.removeItem(LAST_DOC_KEY);
+    if (doc?.id === id) {
+      setDoc(null);
+      setMessages([]);
+    }
+  };
+
+  let content: React.ReactNode;
+  switch (route.view) {
+    case 'chat':
+      content = (
+        <ChatView
+          doc={doc}
+          messages={messages}
+          isAsking={isAsking}
+          isLoadingDoc={isLoadingDoc}
+          health={health}
+          citation={citation}
+          isPdfOpen={isPdfOpen}
+          mobileView={mobileView}
+          onAsk={(q) => ask(q)}
+          onRetry={(m) => m.retryQuestion && ask(m.retryQuestion, m)}
+          onStop={stopAsking}
+          onCite={jumpToPage}
+          onClearChat={clearChat}
+          onPickDocument={() => navigate({ view: 'documents' })}
+          onTogglePdf={() => setIsPdfOpen((v) => !v)}
+          onMobileViewChange={setMobileView}
+        />
+      );
+      break;
+    case 'documents':
+      content = (
+        <DocumentsPage
+          refreshKey={docsRefreshKey}
+          activeDocId={doc?.id}
+          onOpenDocument={openDocument}
+          onDeleted={onDocumentDeleted}
+          onUpload={() => setIsUploadOpen(true)}
+          notify={notify}
+        />
+      );
+      break;
+    case 'library':
+      content = <LibraryPage onOpenDocument={openDocument} />;
+      break;
+    case 'history':
+      content = <HistoryPage onOpenDocument={openDocument} notify={notify} />;
+      break;
+    case 'profile':
+      content = (
+        <ProfilePage
+          user={user}
+          onUserChange={onUserChange}
+          onSignOut={signOut}
+          onAccountDeleted={() => {
+            localStorage.removeItem(LAST_DOC_KEY);
+            window.location.hash = '';
+            onSignedOut();
+          }}
+          notify={notify}
+        />
+      );
+      break;
+    // Admin panel: non-admins who open these links just see their dashboard (the API refuses them anyway).
+    case 'admin':
+      content = user.role === 'admin' ? <AdminOverviewPage onNavigate={goTo} /> : null;
+      break;
+    case 'admin-users':
+      content = user.role === 'admin' ? <AdminUsersPage currentUserId={user.id} notify={notify} /> : null;
+      break;
+    case 'admin-documents':
+      content = user.role === 'admin' ? <AdminDocumentsPage notify={notify} /> : null;
+      break;
+    case 'admin-activity':
+      content = user.role === 'admin' ? <AdminActivityPage /> : null;
+      break;
+    default:
+      break;
+  }
+  if (!content) {
+    content = <DashboardPage user={user} onOpenDocument={openDocument} onNavigate={goTo} onUpload={() => setIsUploadOpen(true)} />;
+  }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden font-sans">
-      {/* Top Navbar */}
-      <Navbar
-        document={document}
-        onOpenUpload={() => setIsUploadModalOpen(true)}
-        onClearChat={handleClearChat}
-        messagesCount={messages.length}
-        activeView={activeView}
-        onViewChange={setActiveView}
-        isPdfPanelOpen={isPdfPanelOpen}
-        onTogglePdfPanel={handleTogglePdfPanel}
+    <div className="flex h-full overflow-hidden bg-white dark:bg-zinc-950">
+      <Sidebar
+        view={route.view}
+        user={user}
+        health={health}
+        theme={theme}
+        currentDocName={doc?.name}
+        isOpen={isMenuOpen}
+        onClose={() => setIsMenuOpen(false)}
+        onNavigate={goTo}
+        onUpload={() => {
+          setIsMenuOpen(false);
+          setIsUploadOpen(true);
+        }}
+        onToggleTheme={onToggleTheme}
+        onSignOut={signOut}
       />
 
-      {/* Main Content Area */}
-      <main className="flex-1 flex overflow-hidden relative">
-        {/* Chat Pane */}
-        <div
-          className={`h-full flex flex-col transition-all duration-300 ease-in-out ${
-            activeView === 'chat' ? 'flex' : 'hidden lg:flex'
-          } ${document && isPdfPanelOpen ? 'w-full lg:w-1/2 xl:w-7/12' : 'w-full'}`}
-        >
-          <ChatArea
-            document={document}
-            messages={messages}
-            isLoading={isLoading}
-            onSendMessage={handleSendMessage}
-            onPageClick={handlePageClick}
-            onOpenUpload={() => setIsUploadModalOpen(true)}
-            isPdfPanelOpen={isPdfPanelOpen}
-            onTogglePdfPanel={handleTogglePdfPanel}
-          />
-        </div>
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Mobile top bar */}
+        <header className="flex h-12 flex-shrink-0 items-center gap-2 border-b border-zinc-200 bg-white px-3 lg:hidden dark:border-zinc-800 dark:bg-zinc-950">
+          <button onClick={() => setIsMenuOpen(true)} className="icon-btn" aria-label="Open menu">
+            <Menu className="h-5 w-5" />
+          </button>
+          <Logo className="h-7 w-7 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900" />
+          <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">NeuroQuery</span>
+        </header>
 
-        {/* PDF Viewer Pane */}
-        {document && (
-          <div
-            className={`h-full flex-col transition-all duration-300 ease-in-out ${
-              activeView === 'pdf' ? 'flex w-full' : 'hidden'
-            } ${isPdfPanelOpen ? 'lg:flex lg:w-1/2 xl:w-5/12' : 'lg:hidden'}`}
-          >
-            <PdfViewer
-              document={document}
-              targetPage={targetPage}
-              highlightExcerpt={highlightExcerpt}
-              onClearHighlight={() => setHighlightExcerpt(null)}
-              onClosePanel={() => setIsPdfPanelOpen(false)}
-            />
-          </div>
-        )}
-      </main>
+        <main className="min-h-0 flex-1">{content}</main>
+      </div>
 
-      {/* Upload & Sample Selector Modal */}
       <UploadModal
-        isOpen={isUploadModalOpen}
-        onClose={() => setIsUploadModalOpen(false)}
-        samples={samples}
-        onSelectSample={selectSample}
-        onUploadCustomFile={handleUploadCustomFile}
-        isLoading={isAnalyzingDoc}
-        loadingMessage={loadingMessage}
-        hasActiveDoc={!!document}
+        isOpen={isUploadOpen}
+        onClose={() => setIsUploadOpen(false)}
+        loadingMessage={uploadMessage}
+        onUpload={uploadFile}
+        onBrowseSamples={() => {
+          setIsUploadOpen(false);
+          navigate({ view: 'library' });
+        }}
       />
+
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>
   );
 }
