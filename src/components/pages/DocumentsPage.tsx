@@ -55,7 +55,9 @@ export const DocumentsPage: React.FC<Props> = ({ refreshKey, activeDocId, onOpen
     const base = draftName.trim();
     setEditingId(null);
     if (!base || base === displayName(d.name)) return;
-    const name = /\.pdf$/i.test(base) ? base : `${base}.pdf`;
+    const extMatch = d.name.match(/\.(pdf|docx|xlsx|pptx|png|jpe?g)$/i);
+    const originalExt = extMatch ? extMatch[0] : '.pdf';
+    const name = /\.(pdf|docx|xlsx|pptx|png|jpe?g)$/i.test(base) ? base : `${base}${originalExt}`;
     try {
       await api.renameDocument(d.id, name);
       setDocs((all) => all?.map((x) => (x.id === d.id ? { ...x, name } : x)) ?? null);

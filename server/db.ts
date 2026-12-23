@@ -130,8 +130,9 @@ for (const g of legacyGroups) {
   );
 }
 
-// Housekeeping: drop expired sessions on startup.
+// Housekeeping: drop expired sessions and any orphaned messages from legacy migrations.
 db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
+db.prepare('DELETE FROM messages WHERE chat_id IS NOT NULL AND chat_id NOT IN (SELECT id FROM chats)').run();
 
 export function newId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;

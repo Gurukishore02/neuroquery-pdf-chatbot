@@ -105,12 +105,20 @@ export async function extractFigures(base64: string, maxFigures = 30): Promise<E
 function getImageObject(page: any, id: string): Promise<any> {
   return new Promise((resolve) => {
     const store = id.startsWith('g_') ? page.commonObjs : page.objs;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (val: any) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(val);
+    };
     try {
-      if (store.has(id)) return resolve(store.get(id));
-      store.get(id, resolve);
-      setTimeout(() => resolve(null), 5000);
+      if (store.has(id)) return finish(store.get(id));
+      timer = setTimeout(() => finish(null), 5000);
+      store.get(id, finish);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }

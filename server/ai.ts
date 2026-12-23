@@ -40,17 +40,32 @@ export function hasApiKey(): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// PDF text extraction (cached per document id)
+// PDF text extraction (bounded LRU cache per document id)
 // ---------------------------------------------------------------------------
+const MAX_TEXT_CACHE = Math.max(1, Number(process.env.TEXT_CACHE_MAX) || 30);
 const textCache = new Map<string, string[]>();
 
 export function forgetText(docId: string) {
   textCache.delete(docId);
 }
 
+function cacheSet(docId: string, pages: string[]) {
+  if (textCache.has(docId)) textCache.delete(docId);
+  else if (textCache.size >= MAX_TEXT_CACHE) {
+    const oldest = textCache.keys().next().value;
+    if (oldest !== undefined) textCache.delete(oldest);
+  }
+  textCache.set(docId, pages);
+}
+
 export async function getPageTexts(docId: string, base64: string): Promise<string[]> {
   const cached = textCache.get(docId);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh recency for LRU eviction.
+    textCache.delete(docId);
+    textCache.set(docId, cached);
+    return cached;
+  }
 
   const pdf = await getDocument({
     data: new Uint8Array(Buffer.from(base64, 'base64')),
@@ -77,7 +92,7 @@ export async function getPageTexts(docId: string, base64: string): Promise<strin
     await pdf.destroy();
   }
 
-  textCache.set(docId, pages);
+  cacheSet(docId, pages);
   return pages;
 }
 
@@ -91,7 +106,7 @@ const STOP = new Set(
 );
 
 function terms(text: string): string[] {
-  return (text.toLowerCase().match(/[a-z0-9][a-z0-9.%$-]*/g) || [])
+  return (text.toLowerCase().match(/[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N}.%$-]*/gu) || [])
     .map((t) => t.replace(/[.-]+$/, ''))
     .filter((t) => t.length > 1 && !STOP.has(t));
 }

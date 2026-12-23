@@ -8,7 +8,7 @@ import { Card, DocIcon, EmptyState, ErrorNote, Page, PrimaryButton, SectionTitle
 
 interface Props {
   user: User;
-  onOpenDocument: (id: string) => void;
+  onOpenDocument: (id: string, chatId?: string) => void;
   onNavigate: (view: View) => void;
   onUpload: () => void;
 }
@@ -107,7 +107,7 @@ export const DashboardPage: React.FC<Props> = ({ user, onOpenDocument, onNavigat
                   <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">
                     {data.recentSearches.map((h) => (
                       <li key={h.id}>
-                        <button onClick={() => onOpenDocument(h.documentId)} className="w-full px-4 py-3 text-left transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
+                        <button onClick={() => onOpenDocument(h.documentId, h.chatId)} className="w-full px-4 py-3 text-left transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/50">
                           <p className="line-clamp-2 text-sm text-zinc-800 dark:text-zinc-200">{h.question}</p>
                           <p className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
                             {displayName(h.documentName)} · {timeAgo(h.timestamp)}

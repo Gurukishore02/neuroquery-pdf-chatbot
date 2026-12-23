@@ -35,10 +35,37 @@ const app = express();
 const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
-// Base64 inflates payloads by ~33%, so allow headroom above the 50 MB file limit.
-app.use(express.json({ limit: '70mb' }));
+// Only accept large JSON payloads on the authenticated document upload route; cap all other routes at 1 MB.
+const jsonSmall = express.json({ limit: '1mb' });
+const jsonUpload = express.json({ limit: '70mb' });
+app.use((req, res, next) => (req.method === 'POST' && req.path === '/api/documents' ? next() : jsonSmall(req, res, next)));
 // Hosting platforms sit behind a proxy: trust it so req.ip / req.secure reflect the visitor.
 app.set('trust proxy', 1);
+
+// Optional CORS for split-origin deployments (e.g. CORS_ORIGIN=https://your-app.vercel.app).
+const allowedOrigins = new Set(
+  (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+if (allowedOrigins.size > 0) {
+  app.use((req, res, next) => {
+    const origin = req.headers.origin?.replace(/\/+$/, '');
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Rate limiting (per signed-in user, or per IP when signed out)
@@ -88,6 +115,7 @@ interface ResolvedDoc {
   suggestedQuestions: string[];
   isSample: boolean;
   category?: string;
+  filePath?: string;
   base64: () => string;
 }
 
@@ -109,7 +137,7 @@ function resolveDocument(user: UserRow, id: string): ResolvedDoc | undefined {
   const row = q.get<DocumentRow>('SELECT * FROM documents WHERE id = ? AND user_id = ?', id, user.id);
   if (!row) return undefined;
   const d = publicDocument(row);
-  return { ...d, base64: () => fs.readFileSync(row.file_path).toString('base64') };
+  return { ...d, filePath: row.file_path, base64: () => fs.readFileSync(row.file_path).toString('base64') };
 }
 
 function documentName(id: string, fallback = 'Deleted document'): string {
@@ -237,7 +265,12 @@ const { adminRouter } = await import('./server/admin.ts');
 app.use(
   '/api/admin',
   auth.requireAdmin,
-  adminRouter({ documentName: (id) => documentName(id), isSample: (id) => SAMPLES.has(id), forgetText })
+  adminRouter({
+    documentName: (id) => documentName(id),
+    isSample: (id) => SAMPLES.has(id),
+    forgetText,
+    deleteFigures: figs.deleteFigures,
+  })
 );
 
 // ---------------------------------------------------------------------------
@@ -418,7 +451,33 @@ app.get('/api/documents', (req, res) => {
   res.json({ documents: rows.map((r) => ({ ...publicDocument(r), questionCount: counts.get(r.id) ?? 0 })) });
 });
 
-/** Opens a document: returns its details, file, saved chats and the active chat's messages. */
+/** Streams the raw PDF file to the signed-in owner (or anyone signed in, for sample documents). */
+app.get('/api/documents/:id/file', (req, res) => {
+  try {
+    const doc = resolveDocument(req.user!, req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.', code: 'DOC_NOT_FOUND' });
+      return;
+    }
+    const base = doc.name.replace(/\.pdf$/i, '') + '.pdf';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="document.pdf"; filename*=UTF-8''${encodeURIComponent(base)}`);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (doc.filePath) {
+      if (!fs.existsSync(doc.filePath)) {
+        res.status(404).json({ error: 'Document file is missing from storage.' });
+        return;
+      }
+      res.sendFile(path.resolve(doc.filePath));
+      return;
+    }
+    res.send(Buffer.from(doc.base64(), 'base64'));
+  } catch (err) {
+    sendError(res, err, 'Could not load the document file.');
+  }
+});
+
+/** Opens a document: returns its details, file URL, saved chats and the active chat's messages. */
 app.get('/api/documents/:id', (req, res) => {
   try {
     const doc = resolveDocument(req.user!, req.params.id);
@@ -436,9 +495,15 @@ app.get('/api/documents/:id', (req, res) => {
           .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND chat_id = ? ORDER BY created_at', req.user!.id, activeChatId)
           .map(publicMessage)
       : [];
-    const { base64, ...info } = doc;
+    const { base64, filePath: _fp, ...info } = doc;
+    const includeBase64 = req.query.includeBase64 === '1';
     res.json({
-      document: { ...info, base64: base64(), figures: figs.figuresFor(doc.id).map(figs.publicFigure) },
+      document: {
+        ...info,
+        fileUrl: `/api/documents/${encodeURIComponent(doc.id)}/file`,
+        ...(includeBase64 ? { base64: base64() } : {}),
+        figures: figs.figuresFor(doc.id).map(figs.publicFigure),
+      },
       chats,
       activeChatId,
       messages,
@@ -448,7 +513,10 @@ app.get('/api/documents/:id', (req, res) => {
   }
 });
 
-app.post('/api/documents', uploadLimiter, async (req, res) => {
+app.post('/api/documents', uploadLimiter, jsonUpload, async (req, res) => {
+  let createdId: string | null = null;
+  let createdFilePath: string | null = null;
+  let committed = false;
   try {
     const { name, base64 } = req.body ?? {};
     if (typeof base64 !== 'string' || !base64 || typeof name !== 'string' || !name.trim()) {
@@ -475,6 +543,7 @@ app.post('/api/documents', uploadLimiter, async (req, res) => {
     const cleanBase64 = buffer.toString('base64');
 
     const id = newId('doc');
+    createdId = id;
     let pages: string[];
     try {
       pages = await getPageTexts(id, cleanBase64);
@@ -501,9 +570,10 @@ app.post('/api/documents', uploadLimiter, async (req, res) => {
     }
 
     if (!pages.some((p) => p.trim())) {
-      warning = figureCount
+      const scanNote = figureCount
         ? 'This looks like a scanned PDF. Its pages are being read from the images in the background; questions will work in a minute.'
         : 'No selectable text or images were found, so questions cannot be answered from this PDF.';
+      warning = [warning, scanNote].filter(Boolean).join(' ');
     } else {
       try {
         const parsed = await askJson(
@@ -532,6 +602,7 @@ app.post('/api/documents', uploadLimiter, async (req, res) => {
     const userDir = path.join(UPLOAD_DIR, req.user!.id);
     fs.mkdirSync(userDir, { recursive: true });
     const filePath = path.join(userDir, `${id}.pdf`);
+    createdFilePath = filePath;
     fs.writeFileSync(filePath, buffer);
 
     const now = Date.now();
@@ -550,14 +621,24 @@ app.post('/api/documents', uploadLimiter, async (req, res) => {
       now,
       converted.kind
     );
+    committed = true;
 
     const row = q.get<DocumentRow>('SELECT * FROM documents WHERE id = ?', id)!;
     figs.describeInBackground(id, pages);
     res.status(201).json({
-      document: { ...publicDocument(row), base64: cleanBase64, figures: figs.figuresFor(id).map(figs.publicFigure) },
+      document: {
+        ...publicDocument(row),
+        fileUrl: `/api/documents/${encodeURIComponent(id)}/file`,
+        figures: figs.figuresFor(id).map(figs.publicFigure),
+      },
       warning,
     });
   } catch (err) {
+    if (!committed && createdId) {
+      forgetText(createdId);
+      figs.deleteFigures(createdId);
+      if (createdFilePath) fs.rmSync(createdFilePath, { force: true });
+    }
     sendError(res, err, 'Failed to upload the document.');
   }
 });
@@ -592,9 +673,14 @@ app.delete('/api/documents/:id', (req, res) => {
 });
 
 app.delete('/api/documents/:id/messages', (req, res) => {
+  const doc = resolveDocument(req.user!, req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.', code: 'DOC_NOT_FOUND' });
+    return;
+  }
   const chatId = typeof req.query.chatId === 'string' && req.query.chatId ? req.query.chatId : null;
   if (chatId) {
-    const chat = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ? AND document_id = ?', chatId, req.user!.id, req.params.id);
+    const chat = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ? AND document_id = ?', chatId, req.user!.id, doc.id);
     if (!chat) {
       res.status(404).json({ error: 'Chat not found.' });
       return;
@@ -602,8 +688,8 @@ app.delete('/api/documents/:id/messages', (req, res) => {
     q.run('DELETE FROM messages WHERE user_id = ? AND chat_id = ?', req.user!.id, chat.id);
     q.run("UPDATE chats SET title = 'New chat', updated_at = ? WHERE id = ?", Date.now(), chat.id);
   } else {
-    q.run('DELETE FROM messages WHERE user_id = ? AND document_id = ?', req.user!.id, req.params.id);
-    q.run('DELETE FROM chats WHERE user_id = ? AND document_id = ?', req.user!.id, req.params.id);
+    q.run('DELETE FROM messages WHERE user_id = ? AND document_id = ?', req.user!.id, doc.id);
+    q.run('DELETE FROM chats WHERE user_id = ? AND document_id = ?', req.user!.id, doc.id);
   }
   res.json({ ok: true });
 });
@@ -807,13 +893,24 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       notes,
     };
 
+    // Guard against the document or chat thread being deleted while the AI call was in flight.
+    if (!resolveDocument(req.user!, doc.id)) {
+      res.status(409).json({ error: 'This document was deleted before the answer finished.', code: 'DOC_DELETED' });
+      return;
+    }
+
     // Only successful exchanges are saved, so failed attempts never pollute history.
     const now = Date.now();
     let chat: ChatRow;
     if (existingChat) {
-      const nextTitle = existingChat.title === 'New chat' && turns.length === 0 ? titleFromQuestion(question) : existingChat.title;
-      q.run('UPDATE chats SET title = ?, updated_at = ? WHERE id = ?', nextTitle, now + 1, existingChat.id);
-      chat = { ...existingChat, title: nextTitle, updated_at: now + 1 };
+      const stillExists = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ? AND document_id = ?', existingChat.id, req.user!.id, doc.id);
+      if (!stillExists) {
+        res.status(409).json({ error: 'This chat was deleted before the answer finished.', code: 'CHAT_DELETED' });
+        return;
+      }
+      const nextTitle = stillExists.title === 'New chat' && turns.length === 0 ? titleFromQuestion(question) : stillExists.title;
+      q.run('UPDATE chats SET title = ?, updated_at = ? WHERE id = ?', nextTitle, now + 1, stillExists.id);
+      chat = { ...stillExists, title: nextTitle, updated_at: now + 1 };
     } else {
       chat = {
         id: newId('chat'),
@@ -888,7 +985,7 @@ async function prepareFigures() {
   for (const sample of SAMPLE_DOCUMENTS) {
     try {
       if (figs.figuresFor(sample.id).length === 0) await figs.captureFigures(sample.id, figs.SAMPLE_OWNER, sample.base64);
-      if (figs.figuresFor(sample.id).some((f) => f.status === 'pending')) {
+      if (process.env.DESCRIBE_SAMPLE_FIGURES === 'true' && figs.figuresFor(sample.id).some((f) => f.status === 'pending')) {
         figs.describeInBackground(sample.id, await getPageTexts(sample.id, sample.base64));
       }
     } catch (err: any) {

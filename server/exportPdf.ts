@@ -136,8 +136,9 @@ export function buildChatPdf(input: ExportInput): Promise<Buffer> {
     if (!pieces.length) return;
     doc.fontSize(size);
     if (measuring) {
-      // Measure with the Latin font; Telugu glyphs are similar in width, and boxes get padding anyway.
-      doc.font(segments.some((s) => s.style === 'bold') ? 'bold' : 'regular');
+      const hasTelugu = pieces.some((p) => p.font === 'te' || p.font === 'teBold');
+      const isBold = segments.some((s) => s.style === 'bold');
+      doc.font(hasTelugu ? (isBold ? 'teBold' : 'te') : isBold ? 'bold' : 'regular');
       measured += doc.heightOfString(pieces.map((p) => p.text).join(''), { width: w, lineGap: 2.5 });
       if (opts.gap) measured += opts.gap * doc.currentLineHeight(true);
       return;
@@ -367,13 +368,14 @@ export function buildChatPdf(input: ExportInput): Promise<Buffer> {
         write([{ text: 'Document vs. web', style: 'bold', color: C.heading }], { x, width: w, size: 8.5 });
         if (a.web.comparison) markdown(a.web.comparison, { x, width: w, size: 9.5 });
         (a.web.sources ?? []).forEach((s: { title: string; url: string }, i: number) => {
+          const safeUrl = /^https?:\/\//i.test(s.url) ? s.url : undefined;
           write(
             [
               { text: `${i + 1}. `, style: 'regular', color: C.muted },
               { text: `${s.title}  `, style: 'regular' },
-              { text: s.url, style: 'regular', color: C.link },
+              { text: s.url, style: 'regular', color: safeUrl ? C.link : C.muted },
             ],
-            { x, width: w, size: 8, link: s.url }
+            { x, width: w, size: 8, link: safeUrl }
           );
         });
       });
@@ -398,9 +400,15 @@ export function buildChatPdf(input: ExportInput): Promise<Buffer> {
     doc.page.margins.bottom = 0; // writing inside the bottom margin must not add pages
     const y = doc.page.height - 36;
     doc.save().moveTo(left, y - 6).lineTo(left + width, y - 6).lineWidth(0.5).strokeColor(C.line).stroke().restore();
-    doc.font('regular').fontSize(7.5).fillColor(C.muted);
-    doc.text(`NeuroQuery · ${clean(displayName(input.document.name)).replace(/[\u0C00-\u0C7F]+/g, '…')}`, left, y, { width: width * 0.7, lineBreak: false });
-    doc.text(`Page ${i - range.start + 1} of ${range.count}`, left, y, { width, align: 'right', lineBreak: false });
+    doc.fontSize(7.5).fillColor(C.muted);
+    const footerRuns = scriptRuns(`NeuroQuery · ${clean(displayName(input.document.name))}`);
+    footerRuns.forEach((r, idx) => {
+      doc.font(r.telugu ? 'te' : 'regular');
+      const opts = { width: width * 0.7, continued: idx < footerRuns.length - 1, lineBreak: false };
+      if (idx === 0) doc.text(r.text, left, y, opts);
+      else doc.text(r.text, opts);
+    });
+    doc.font('regular').text(`Page ${i - range.start + 1} of ${range.count}`, left, y, { width, align: 'right', lineBreak: false });
     doc.page.margins.bottom = savedBottom;
   }
 

@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { AccuracyReport, ClaimStatus } from '../types.ts';
+import { safeHttpUrl } from '../utils/formatters.ts';
 
 export function scoreLabel(score: number) {
   return score >= 80 ? 'High' : score >= 60 ? 'Moderate' : 'Low';
@@ -125,10 +126,10 @@ export const AccuracyPanel: React.FC<{
                           <span className="ml-1 text-zinc-400">
                             [
                             {c.sources.map((n, k) =>
-                              sources[n - 1] ? (
+                              sources[n - 1] && safeHttpUrl(sources[n - 1].url) ? (
                                 <React.Fragment key={n}>
                                   {k > 0 && ', '}
-                                  <a href={sources[n - 1].url} target="_blank" rel="noopener noreferrer" title={sources[n - 1].title} className="underline underline-offset-2 hover:text-zinc-700 dark:hover:text-zinc-200">
+                                  <a href={safeHttpUrl(sources[n - 1].url)} target="_blank" rel="noopener noreferrer" title={sources[n - 1].title} className="underline underline-offset-2 hover:text-zinc-700 dark:hover:text-zinc-200">
                                     {n}
                                   </a>
                                 </React.Fragment>

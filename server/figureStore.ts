@@ -110,14 +110,15 @@ export function deleteFigures(documentId: string) {
 // ---------------------------------------------------------------------------
 // Background description queue (sequential, to respect Groq rate limits)
 // ---------------------------------------------------------------------------
-const queue: { documentId: string; pageTexts: string[] }[] = [];
+const MAX_RATE_LIMIT_RETRIES = 3;
+const queue: { documentId: string; pageTexts: string[]; retries: number }[] = [];
 let running = false;
 
 /** Queues AI descriptions for every pending figure of a document. */
 export function describeInBackground(documentId: string, pageTexts: string[]) {
   if (!hasApiKey()) return;
   if (queue.some((j) => j.documentId === documentId)) return;
-  queue.push({ documentId, pageTexts });
+  queue.push({ documentId, pageTexts, retries: 0 });
   if (!running) void drain();
 }
 
@@ -132,12 +133,18 @@ async function drain() {
         try {
           const d = await describeFigure(fs.readFileSync(f.file_path), job.pageTexts[f.page - 1] ?? '', !!f.full_page);
           q.run("UPDATE figures SET status = 'ready', title = ?, kind = ?, description = ? WHERE id = ?", d.title, d.kind, d.description, f.id);
+          job.retries = 0; // progress made: reset retry counter
         } catch (err: any) {
           console.warn(`Figure ${f.id} description failed:`, err?.message);
-          // Rate limited: leave pending and retry later; other errors: mark failed.
+          // Rate limited: retry a bounded number of times so quota exhaustion doesn't loop forever.
           if (err?.code === 'RATE_LIMIT') {
-            queue.push(job);
-            await new Promise((r) => setTimeout(r, 30_000));
+            if (job.retries < MAX_RATE_LIMIT_RETRIES) {
+              job.retries++;
+              queue.push(job);
+              if (queue.length === 1) await new Promise((r) => setTimeout(r, 30_000 * job.retries));
+            } else {
+              console.warn(`Figure descriptions for ${job.documentId} paused after ${MAX_RATE_LIMIT_RETRIES} rate-limit retries; will resume on restart.`);
+            }
             break;
           }
           q.run("UPDATE figures SET status = 'failed' WHERE id = ?", f.id);
@@ -163,7 +170,7 @@ export function pagesWithFigures(pages: string[], figures: FigureRow[]): string[
 
 /** Picks up to `max` figures relevant to the question (by description overlap, or by visual wording + cited pages). */
 export function pickRelevantFigures(figures: FigureRow[], question: string, likelyPages: number[], visualQuestion: boolean, max = 2): FigureRow[] {
-  const terms = new Set((question.toLowerCase().match(/[a-z0-9][a-z0-9.%-]{2,}/g) || []).filter((t) => !STOP.has(t)));
+  const terms = new Set((question.toLowerCase().match(/[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N}.%-]{2,}/gu) || []).filter((t) => !STOP.has(t)));
   const scored = figures
     .filter((f) => f.status === 'ready' || f.status === 'pending')
     .map((f) => {

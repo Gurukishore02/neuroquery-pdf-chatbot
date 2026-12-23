@@ -21,7 +21,8 @@ import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, 
 import { getWebSearch, setWebSearch } from '../utils/prefs.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { AccuracyPanel } from './AccuracyPanel.tsx';
-import { displayName } from '../utils/formatters.ts';
+import { displayName, safeHttpUrl } from '../utils/formatters.ts';
+import { apiUrl } from '../utils/api.ts';
 
 interface ChatAreaProps {
   doc: DocumentInfo | null;
@@ -496,7 +497,7 @@ function FigureCards({ figures, onCite }: { figures: AnswerFigure[]; onCite: (pa
             </button>
           </div>
           <button onClick={() => onCite(f.page, undefined, f.box)} className="block w-full bg-zinc-50 p-3 dark:bg-zinc-950" title="Show in document">
-            <img src={f.url} alt={f.title} loading="lazy" className="mx-auto max-h-80 object-contain" />
+            <img src={apiUrl(f.url)} alt={f.title} loading="lazy" className="mx-auto max-h-80 object-contain" />
           </button>
           <figcaption className="border-t border-zinc-200 px-3.5 py-3 dark:border-zinc-800">
             <p className="mb-1 text-xs font-medium text-zinc-500 dark:text-zinc-400">What this diagram shows</p>
@@ -555,7 +556,7 @@ function WebSection({ web }: { web: WebFindings }) {
             <li key={src.url} className="flex items-baseline gap-2 text-xs">
               <span className="w-4 flex-shrink-0 text-right text-zinc-400 tabular-nums">{i + 1}.</span>
               <a
-                href={src.url}
+                href={safeHttpUrl(src.url) ?? '#'}
                 target="_blank"
                 rel="noopener noreferrer"
                 title={src.url}

@@ -30,14 +30,20 @@ export function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-/** Lowercase, strip punctuation and collapse whitespace, for fuzzy excerpt matching. */
+/** Lowercase, strip punctuation and collapse whitespace (Unicode-aware), for fuzzy excerpt matching. */
 export function normalizeForMatch(text: string): string {
   return text
     .toLowerCase()
-    .replace(/[‘’“”"'`]/g, '')
-    .replace(/[^a-z0-9.%$/-]+/g, ' ')
+    .replace(/[\u2018\u2019\u201C\u201D"'`]/g, '')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/[^\p{L}\p{M}\p{N}.%$/-]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** Ensures external links only allow http/https URLs. */
+export function safeHttpUrl(url: string): string | undefined {
+  return /^https?:\/\//i.test(url) ? url : undefined;
 }
 
 /** Removes the file extension of supported upload formats for display. */

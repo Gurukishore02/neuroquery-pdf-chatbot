@@ -29,10 +29,17 @@ const parser = new XMLParser({
     ['sheet', 'Relationship', 'si', 'r', 'row', 'c', 'numFmt', 'xf', 'sldId', 'sp', 'pic', 'graphicFrame', 'grpSp', 'p', 'tr', 'tc', 'fld', 'br'].includes(name),
 });
 
+/** Rewrites r:id attributes before parsing so removeNSPrefix cannot collide them with plain id attributes. */
+function preserveRelId(xml: string): string {
+  return xml.replace(/<[^<>]+>/g, (tag) =>
+    tag.replace(/("[^"]*"|'[^']*')|(\s)r:id(\s*=)/g, (m, quoted, ws, eq) => (quoted ? m : `${ws}relId${eq}`))
+  );
+}
+
 async function readXml(zip: JSZip, path: string): Promise<any | null> {
   const file = zip.file(path);
   if (!file) return null;
-  return parser.parse(await file.async('string'));
+  return parser.parse(preserveRelId(await file.async('string')));
 }
 
 /** Text of an XML node that may be a plain string, a number, or an object with #text. */
@@ -98,8 +105,10 @@ function formatNumber(v: number): string {
   return String(Number(v.toPrecision(12)));
 }
 
-function excelDate(serial: number, withTime: boolean): string {
-  const ms = Math.round((serial - 25569) * 86400 * 1000); // 1900 date system (serial 25569 = 1970-01-01)
+function excelDate(serial: number, withTime: boolean, is1904 = false): string {
+  // 1900 date system: serial 25569 = 1970-01-01; 1904 (Mac) date system: serial 24107 = 1970-01-01.
+  const epochOffset = is1904 ? 24107 : 25569;
+  const ms = Math.round((serial - epochOffset) * 86400 * 1000);
   const d = new Date(ms);
   const date = d.toISOString().slice(0, 10);
   return withTime && serial % 1 !== 0 ? `${date} ${d.toISOString().slice(11, 16)}` : date;
@@ -127,6 +136,8 @@ export async function xlsxToPdf(buf: Buffer): Promise<ConvertResult> {
   }) as { date?: boolean; time?: boolean; percent?: boolean }[];
 
   const workbook = await readXml(zip, 'xl/workbook.xml');
+  const date1904 = workbook?.workbook?.workbookPr?.['@_date1904'];
+  const is1904 = date1904 === '1' || date1904 === 'true';
   const rels = await relsOf(zip, 'xl/workbook.xml');
   const sheets = (workbook?.workbook?.sheets?.sheet ?? []).filter((s: any) => (s['@_state'] ?? 'visible') === 'visible');
   if (!sheets.length) throw new HttpError(400, 'This Excel file has no visible sheets.', 'BAD_FILE');
@@ -138,7 +149,7 @@ export async function xlsxToPdf(buf: Buffer): Promise<ConvertResult> {
   let renderedSheets = 0;
 
   for (const sheet of sheets) {
-    const target = rels.get(sheet['@_id'])?.target;
+    const target = rels.get(sheet['@_relId'] ?? sheet['@_id'])?.target;
     const ws = target ? await readXml(zip, target) : null;
     const rows: any[] = ws?.worksheet?.sheetData?.row ?? [];
 
@@ -165,7 +176,7 @@ export async function xlsxToPdf(buf: Buffer): Promise<ConvertResult> {
         else if (raw !== '') {
           const num = Number(raw);
           const kind = styleKind[Number(c['@_s'] ?? 0)] ?? {};
-          value = Number.isNaN(num) ? raw : kind.date ? excelDate(num, !!kind.time) : kind.percent ? `${formatNumber(num * 100)}%` : formatNumber(num);
+          value = Number.isNaN(num) ? raw : kind.date ? excelDate(num, !!kind.time, is1904) : kind.percent ? `${formatNumber(num * 100)}%` : formatNumber(num);
         }
         value = value.replace(/\s+/g, ' ').trim();
         if (!value) continue;
@@ -229,7 +240,7 @@ export async function xlsxToPdf(buf: Buffer): Promise<ConvertResult> {
           return doc.heightOfString(cells[ci] || ' ', { width: widths[k] - pad * 2, lineGap: 1 });
         });
         const h = Math.max(...heights) + pad * 2;
-        if (doc.y + h > doc.page.height - doc.page.margins.bottom) {
+        if (doc.y > doc.page.margins.top + 1 && doc.y + h > doc.page.height - doc.page.margins.bottom) {
           doc.addPage();
           if (!isHeader) drawRow(header, true); // repeat header on each new page
         }
@@ -320,7 +331,7 @@ export async function pptxToPdf(buf: Buffer): Promise<ConvertResult> {
   });
 
   for (let i = 0; i < slideIds.length; i++) {
-    const path = presRels.get(slideIds[i]['@_id'])?.target;
+    const path = presRels.get(slideIds[i]['@_relId'] ?? slideIds[i]['@_id'])?.target;
     if (!path) continue;
     const slideXml = await readXml(zip, path);
     const rels = await relsOf(zip, path);
@@ -425,7 +436,8 @@ export async function pptxToPdf(buf: Buffer): Promise<ConvertResult> {
         }
         doc.moveDown(0.3);
       } else if (it.kind === 'table' && it.rows) {
-        const cols = Math.max(...it.rows.map((r) => r.length));
+        const cols = Math.max(0, ...it.rows.map((r) => r.length));
+        if (!cols) continue;
         const colW = width / cols;
         it.rows.forEach((row, ri) => {
           doc.fontSize(12);
@@ -439,6 +451,7 @@ export async function pptxToPdf(buf: Buffer): Promise<ConvertResult> {
             write([{ text: t, bold: ri === 0 }], { x: margin + ci * colW + 6, width: colW - 12, size: 12, lineGap: 1 });
           });
           doc.y = y + h;
+          doc.x = margin;
         });
         doc.moveDown(0.6);
       } else if (it.kind === 'image' && it.image) {

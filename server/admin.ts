@@ -14,6 +14,8 @@ interface AdminDeps {
   isSample: (id: string) => boolean;
   /** Drops cached extracted text for a deleted document. */
   forgetText: (id: string) => void;
+  /** Removes extracted figure rows and PNG files for a deleted document. */
+  deleteFigures: (id: string) => void;
 }
 
 const DAY = 86_400_000;
@@ -27,12 +29,27 @@ function likeParam(search: string): string {
   return `%${search.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
 }
 
-function removeUploadedDocument(doc: DocumentRow, forgetText: (id: string) => void) {
+function fileBytes(filePath: string): number {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
+function docDiskBytes(doc: Pick<DocumentRow, 'id' | 'file_path' | 'size'>): number {
+  const pdfBytes = fileBytes(doc.file_path) || doc.size;
+  const figs = q.all<{ file_path: string }>('SELECT file_path FROM figures WHERE document_id = ?', doc.id);
+  return pdfBytes + figs.reduce((sum, f) => sum + fileBytes(f.file_path), 0);
+}
+
+function removeUploadedDocument(doc: DocumentRow, deps: Pick<AdminDeps, 'forgetText' | 'deleteFigures'>) {
   q.run('DELETE FROM messages WHERE document_id = ?', doc.id);
   q.run('DELETE FROM chats WHERE document_id = ?', doc.id);
   q.run('DELETE FROM documents WHERE id = ?', doc.id);
   fs.rmSync(doc.file_path, { force: true });
-  forgetText(doc.id);
+  deps.forgetText(doc.id);
+  deps.deleteFigures(doc.id);
 }
 
 export function adminRouter(deps: AdminDeps): express.Router {
@@ -45,6 +62,9 @@ export function adminRouter(deps: AdminDeps): express.Router {
     const now = Date.now();
     const count = (sql: string, ...p: any[]) => q.get<{ n: number }>(sql, ...p)!.n;
 
+    const allDocs = q.all<Pick<DocumentRow, 'id' | 'file_path' | 'size'>>('SELECT id, file_path, size FROM documents');
+    const storageBytes = allDocs.reduce((sum, d) => sum + docDiskBytes(d), 0);
+
     const totals = {
       users: count('SELECT COUNT(*) AS n FROM users'),
       admins: count("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'"),
@@ -52,7 +72,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
       activeUsers7d: count('SELECT COUNT(*) AS n FROM users WHERE last_active_at > ?', now - 7 * DAY),
       documents: count('SELECT COUNT(*) AS n FROM documents'),
       pages: count('SELECT COALESCE(SUM(page_count), 0) AS n FROM documents'),
-      storageBytes: count('SELECT COALESCE(SUM(size), 0) AS n FROM documents'),
+      storageBytes,
       questions: count("SELECT COUNT(*) AS n FROM messages WHERE role = 'user'"),
       questionsToday: count("SELECT COUNT(*) AS n FROM messages WHERE role = 'user' AND created_at > ?", new Date().setHours(0, 0, 0, 0)),
     };
@@ -91,15 +111,18 @@ export function adminRouter(deps: AdminDeps): express.Router {
     const search = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     const where = search ? "WHERE u.name LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\'" : '';
     const params = search ? [likeParam(search), likeParam(search)] : [];
-    const users = q.all<UserRow & { documents: number; questions: number; storage: number }>(
+    const users = q.all<UserRow & { documents: number; questions: number }>(
       `SELECT u.*,
          (SELECT COUNT(*) FROM documents d WHERE d.user_id = u.id) AS documents,
-         (SELECT COALESCE(SUM(size), 0) FROM documents d WHERE d.user_id = u.id) AS storage,
          (SELECT COUNT(*) FROM messages m WHERE m.user_id = u.id AND m.role = 'user') AS questions
        FROM users u ${where}
        ORDER BY u.created_at DESC`,
       ...params
     );
+    const storageByUser = new Map<string, number>();
+    for (const d of q.all<Pick<DocumentRow, 'id' | 'user_id' | 'file_path' | 'size'>>('SELECT id, user_id, file_path, size FROM documents')) {
+      storageByUser.set(d.user_id, (storageByUser.get(d.user_id) ?? 0) + docDiskBytes(d));
+    }
     res.json({
       users: users.map((u) => ({
         id: u.id,
@@ -111,7 +134,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
         lastActiveAt: u.last_active_at,
         documents: u.documents,
         questions: u.questions,
-        storage: u.storage,
+        storage: storageByUser.get(u.id) ?? 0,
       })),
     });
   });
@@ -153,7 +176,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
     }
     const docs = q.all<DocumentRow>('SELECT * FROM documents WHERE user_id = ?', target.id);
     q.run('DELETE FROM users WHERE id = ?', target.id); // cascades to sessions, documents, messages
-    for (const d of docs) deps.forgetText(d.id);
+    for (const d of docs) (deps.forgetText(d.id), deps.deleteFigures(d.id));
     fs.rmSync(path.join(UPLOAD_DIR, target.id), { recursive: true, force: true });
     res.json({ ok: true });
   });
@@ -176,7 +199,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
       documents: rows.map((d) => ({
         id: d.id,
         name: d.name,
-        size: d.size,
+        size: docDiskBytes(d),
         pageCount: d.page_count,
         createdAt: d.created_at,
         lastOpenedAt: d.last_opened_at,
@@ -192,7 +215,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
       res.status(404).json({ error: 'Document not found.' });
       return;
     }
-    removeUploadedDocument(doc, deps.forgetText);
+    removeUploadedDocument(doc, deps);
     res.json({ ok: true });
   });
 

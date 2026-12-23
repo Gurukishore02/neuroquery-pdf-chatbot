@@ -24,7 +24,7 @@ function normalize(text: string): string {
     .toLowerCase()
     .replace(/[\u2018\u2019\u201C\u201D"'`]/g, '')
     .replace(/[\u2010-\u2015]/g, '-')
-    .replace(/[^\p{L}\p{N}.%$/-]+/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}.%$/-]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

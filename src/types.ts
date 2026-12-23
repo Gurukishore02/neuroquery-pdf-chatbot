@@ -5,8 +5,10 @@ export interface DocumentInfo {
   pageCount: number;
   summary: string;
   suggestedQuestions: string[];
-  /** Raw base64 (no data: prefix). Used to render the PDF and to re-send it if the server lost it. */
-  base64: string;
+  /** URL to stream the raw PDF binary from the server. */
+  fileUrl?: string;
+  /** Optional raw base64 (no data: prefix). Only populated if requested explicitly. */
+  base64?: string;
   isSample?: boolean;
   /** Original upload format (stored as PDF). */
   sourceType?: 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'image';

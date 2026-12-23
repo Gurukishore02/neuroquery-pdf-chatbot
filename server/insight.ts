@@ -98,7 +98,13 @@ function parseJson(text: string): any {
     return JSON.parse(cleaned);
   } catch {
     const m = cleaned.match(/\{[\s\S]*\}/);
-    if (m) return JSON.parse(m[0]);
+    if (m) {
+      try {
+        return JSON.parse(m[0]);
+      } catch {
+        /* fall through to HttpError */
+      }
+    }
     throw new HttpError(502, 'The model returned malformed JSON.', 'AI_ERROR');
   }
 }

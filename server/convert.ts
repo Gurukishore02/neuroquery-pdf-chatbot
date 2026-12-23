@@ -34,16 +34,19 @@ export interface ConvertResult {
 // ---------------------------------------------------------------------------
 // Type detection (by content, not by file name)
 // ---------------------------------------------------------------------------
+const DOCX_MARKER = Buffer.from('word/document.xml', 'latin1');
+const XLSX_MARKER = Buffer.from('xl/workbook.xml', 'latin1');
+const PPTX_MARKER = Buffer.from('ppt/presentation.xml', 'latin1');
+
 function detect(buf: Buffer, name: string): SourceKind | 'png' | 'jpeg' | 'legacy' | 'unknown' {
   if (buf.subarray(0, 1024).toString('latin1').includes('%PDF-')) return 'pdf';
   if (buf.length > 8 && buf[0] === 0x89 && buf.toString('latin1', 1, 4) === 'PNG') return 'png';
   if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
   if (buf.length > 4 && buf.toString('latin1', 0, 4) === 'PK\u0003\u0004') {
-    // Office files are zips; the entry names identify the application.
-    const entries = buf.toString('latin1');
-    if (entries.includes('word/document.xml')) return 'docx';
-    if (entries.includes('xl/workbook.xml')) return 'xlsx';
-    if (entries.includes('ppt/presentation.xml')) return 'pptx';
+    // Office files are zips; check entry names directly in the Buffer to avoid allocating a 50 MB string.
+    if (buf.includes(DOCX_MARKER)) return 'docx';
+    if (buf.includes(XLSX_MARKER)) return 'xlsx';
+    if (buf.includes(PPTX_MARKER)) return 'pptx';
     const ext = name.toLowerCase().match(/\.(docx|xlsx|pptx)$/)?.[1];
     if (ext) return ext as SourceKind;
   }
@@ -144,6 +147,18 @@ async function ocr(buf: Buffer, langs: string[]): Promise<{ words: OcrWord[][]; 
 async function imageToPdf(buf: Buffer): Promise<ConvertResult> {
   const notes: string[] = [];
 
+  // Validate image bytes BEFORE spawning tesseract.js (corrupt PNGs can crash its worker thread).
+  const { doc, done } = newDoc();
+  let img: { width: number; height: number };
+  try {
+    img = (doc as any).openImage(buf) as { width: number; height: number };
+  } catch {
+    throw new HttpError(400, 'This image file could not be read. It may be corrupted or in an unsupported format.', 'BAD_IMAGE');
+  }
+  if (!img?.width || !img?.height) {
+    throw new HttpError(400, 'This image file has invalid dimensions.', 'BAD_IMAGE');
+  }
+
   // English first; if it reads poorly, retry with English + Telugu and keep the better result.
   let result = await ocr(buf, ['eng']).catch(() => ({ words: [] as OcrWord[][], confidence: 0 }));
   if (result.confidence < 60) {
@@ -154,8 +169,6 @@ async function imageToPdf(buf: Buffer): Promise<ConvertResult> {
   if (!wordCount) notes.push('No readable text was found in the image. Answers will rely on the image description.');
   else if (result.confidence < 60) notes.push(`Text in the image was hard to read (OCR confidence ${Math.round(result.confidence)}%). Some answers may be incomplete.`);
 
-  const { doc, done } = newDoc();
-  const img = (doc as any).openImage(buf) as { width: number; height: number };
   // Fit the image on an A4-sized page (portrait or landscape), keeping its aspect ratio.
   const landscape = img.width > img.height;
   const [maxW, maxH] = landscape ? [842, 595] : [595, 842];

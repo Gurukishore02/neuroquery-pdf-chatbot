@@ -39,8 +39,11 @@ function readCookie(req: express.Request, name: string): string | undefined {
 
 function cookieAttrs(req: express.Request, maxAgeSec: number): string {
   // Secure whenever the visitor is on HTTPS (behind a host's proxy, req.secure reads X-Forwarded-Proto).
-  const secure = req.secure ? '; Secure' : '';
-  return `Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secure}`;
+  // Split-origin deployments (e.g. Vercel frontend + Render API) need SameSite=None; Secure.
+  const crossSite = process.env.CROSS_SITE_COOKIES === 'true' || Boolean(process.env.CORS_ORIGIN?.trim());
+  const sameSite = crossSite && req.secure ? 'None' : 'Lax';
+  const secure = req.secure || sameSite === 'None' ? '; Secure' : '';
+  return `Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${maxAgeSec}${secure}`;
 }
 
 export function startSession(req: express.Request, res: express.Response, userId: string) {

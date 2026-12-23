@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { Citation, DocumentInfo, FigureBox } from '../types.ts';
 import { base64ToBlobUrl, base64ToBytes, displayName, formatBytes, normalizeForMatch } from '../utils/formatters.ts';
+import { apiUrl } from '../utils/api.ts';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -54,9 +55,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ doc, citation, onClose }) 
 
   const totalPages = pdf?.numPages ?? doc.pageCount;
 
-  // Blob URL for download / open-in-new-tab; revoked when the document changes.
-  const blobUrl = useMemo(() => base64ToBlobUrl(doc.base64), [doc.base64]);
-  useEffect(() => () => URL.revokeObjectURL(blobUrl), [blobUrl]);
+  // Stream from server URL when available (avoids holding a duplicate 50+ MB base64 copy in RAM).
+  const streamUrl = doc.fileUrl ? apiUrl(doc.fileUrl) : null;
+  const blobUrl = useMemo(() => (!streamUrl && doc.base64 ? base64ToBlobUrl(doc.base64) : null), [streamUrl, doc.base64]);
+  useEffect(() => () => { if (blobUrl) URL.revokeObjectURL(blobUrl); }, [blobUrl]);
+  const fileHref = streamUrl ?? blobUrl ?? '#';
 
   // Load the PDF.
   useEffect(() => {
@@ -65,7 +68,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ doc, citation, onClose }) 
     setLoadError(null);
     setPage(1);
     setZoom(1);
-    const task = pdfjs.getDocument({ data: base64ToBytes(doc.base64) });
+    const task = streamUrl
+      ? pdfjs.getDocument({ url: streamUrl, withCredentials: true })
+      : pdfjs.getDocument({ data: base64ToBytes(doc.base64 || '') });
     task.promise.then(
       (loaded) => !cancelled && setPdf(loaded),
       (err) => !cancelled && setLoadError(err?.message || 'This PDF could not be displayed.')
@@ -74,7 +79,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ doc, citation, onClose }) 
       cancelled = true;
       task.destroy();
     };
-  }, [doc.id, doc.base64]);
+  }, [doc.id, streamUrl, doc.base64]);
 
   // Follow citations from the chat (nonce makes repeated clicks re-trigger).
   useEffect(() => {
@@ -256,10 +261,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ doc, citation, onClose }) 
         <div className="mx-1 hidden h-5 w-px bg-zinc-200 sm:block dark:bg-zinc-800" />
 
         <div className="flex items-center gap-0.5">
-          <a className="icon-btn hidden sm:inline-flex" href={blobUrl} download={`${displayName(doc.name)}.pdf`} title="Download PDF" aria-label="Download PDF">
+          <a className="icon-btn hidden sm:inline-flex" href={fileHref} download={`${displayName(doc.name)}.pdf`} title="Download PDF" aria-label="Download PDF">
             <Download className="h-4 w-4" />
           </a>
-          <a className="icon-btn hidden sm:inline-flex" href={blobUrl} target="_blank" rel="noopener noreferrer" title="Open in new tab" aria-label="Open in new tab">
+          <a className="icon-btn hidden sm:inline-flex" href={fileHref} target="_blank" rel="noopener noreferrer" title="Open in new tab" aria-label="Open in new tab">
             <ExternalLink className="h-4 w-4" />
           </a>
           <button
@@ -309,7 +314,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ doc, citation, onClose }) 
         {loadError ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <p className="text-sm text-zinc-500">{loadError}</p>
-            <a href={blobUrl} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-zinc-700 underline underline-offset-2 dark:text-zinc-300">
+            <a href={fileHref} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-zinc-700 underline underline-offset-2 dark:text-zinc-300">
               Open the PDF in a new tab
             </a>
           </div>

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { ChatMessage, ChatSummary, Citation, DocumentInfo, FigureBox, HealthStatus } from '../types.ts';
 import { displayName, SOURCE_LABEL } from '../utils/formatters.ts';
+import { apiUrl } from '../utils/api.ts';
 import { ChatArea } from './ChatArea.tsx';
 import { PdfViewer } from './PdfViewer.tsx';
 
@@ -127,7 +128,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const exportUrl = doc
-    ? `/api/documents/${encodeURIComponent(doc.id)}/export.pdf${activeChatId ? `?chatId=${encodeURIComponent(activeChatId)}` : ''}`
+    ? apiUrl(`/api/documents/${encodeURIComponent(doc.id)}/export.pdf${activeChatId ? `?chatId=${encodeURIComponent(activeChatId)}` : ''}`)
     : '#';
 
   return (

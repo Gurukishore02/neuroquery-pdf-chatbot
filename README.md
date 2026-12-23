@@ -45,7 +45,7 @@ Limitation: diagrams drawn as vector graphics (lines and shapes rather than an e
 
 ## Run locally
 
-**Prerequisites:** Node.js **22.5 or newer** (for the built-in `node:sqlite` module).
+**Prerequisites:** Node.js **22.18 or newer** (for native TypeScript type-stripping and the built-in `node:sqlite` module without experimental flags).
 
 1. Install dependencies:
    ```bash
@@ -95,7 +95,7 @@ The app is a single Node server that stores data on disk, so it needs a host wit
 |---|---|
 | Build command | `npm install && npm run build` |
 | Start command | `npm start` |
-| Node version | 22.5+ |
+| Node version | 22.18+ |
 | Environment | `GROQ_API_KEY` (required), `DATA_DIR` pointing at the persistent disk |
 
 - **Render:** add a Disk (e.g. mounted at `/var/data`) and set `DATA_DIR=/var/data`. Free instances have no disk, so accounts would be lost on every restart.
@@ -106,5 +106,5 @@ The app is a single Node server that stores data on disk, so it needs a host wit
 
 ## Notes
 
-- Scanned (image-only) PDFs have no selectable text and can be viewed but not queried.
+- Scanned (image-only) PDFs have no selectable text; their pages are extracted as images and described/transcribed in the background by the vision model so they become searchable once processed (set `DESCRIBE_SAMPLE_FIGURES=true` to also pre-describe built-in sample figures on startup).
 - Per-user rate limits protect the Groq quota: `RATE_LIMIT_CHAT`, `RATE_LIMIT_UPLOAD`, `RATE_LIMIT_AUTH` (per minute).

@@ -10,6 +10,10 @@ import type {
 } from '../types.ts';
 import { getWebSearch } from './prefs.ts';
 
+/** Optional backend origin for split-origin deploys (e.g. Vercel frontend + Render API). Empty = same origin. */
+export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+export const apiUrl = (path: string) => (/^https?:\/\//i.test(path) ? path : `${API_BASE}${path}`);
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -26,7 +30,7 @@ export const UNAUTHORIZED_EVENT = 'nq:unauthorized';
 export async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(url, { credentials: 'same-origin', ...init });
+    res = await fetch(apiUrl(url), { credentials: API_BASE ? 'include' : 'same-origin', ...init });
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err;
     throw new ApiError('Cannot reach the NeuroQuery server. Is it running?', 0, 'OFFLINE');

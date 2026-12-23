@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "NODE_ENV=production node server.ts",
+    "start": "node -e \"process.env.NODE_ENV='production'; import('./server.ts')\"",
     "preview": "npm run build && npm start",
-    "clean": "rm -rf dist server.js",
+    "clean": "node -e \"import('node:fs').then(fs => ['dist','server.js'].forEach(p => fs.rmSync(p,{recursive:true,force:true})))\"",
     "lint": "tsc --noEmit",
     "seed": "node server.ts --seed"
   },
@@ -47,6 +47,6 @@
     "typescript": "^7.0.2"
   },
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.18"
   }
 }
