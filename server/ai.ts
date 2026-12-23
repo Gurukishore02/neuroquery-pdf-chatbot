@@ -1,9 +1,8 @@
 /**
- * AI layer: Groq (OpenAI-compatible chat completions) + server-side PDF text extraction.
+ * AI layer: Google Gemini API + server-side PDF text extraction.
  *
- * Groq models cannot read PDF bytes, so we extract the text of every page with pdf.js,
- * pick the pages most relevant to the question, and send them labelled with their page
- * numbers. The model is asked to cite those page numbers.
+ * We extract the text of every page with pdf.js, pick the pages most relevant to the question,
+ * and send them labelled with their page numbers. The model is asked to cite those page numbers.
  */
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
@@ -24,19 +23,19 @@ export class HttpError extends Error {
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
-const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
-export const MODELS = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b')
+export const MODELS = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite,gemini-3.1-flash-lite')
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
 
-/** Max characters of PDF text sent per request (~4-5k tokens), to stay inside Groq rate limits. */
-const CONTEXT_CHAR_BUDGET = Number(process.env.CONTEXT_CHAR_BUDGET) || 18000;
+/** Max characters of PDF text sent per request, to stay responsive and inside free-tier limits. */
+const CONTEXT_CHAR_BUDGET = Number(process.env.CONTEXT_CHAR_BUDGET) || 24000;
 
 export function hasApiKey(): boolean {
-  const key = process.env.GROQ_API_KEY;
-  return Boolean(key && key.trim() && !key.includes('your_groq_api_key'));
+  const key = process.env.GEMINI_API_KEY;
+  return Boolean(key && key.trim() && !key.includes('your_gemini_api_key'));
 }
 
 // ---------------------------------------------------------------------------
@@ -61,7 +60,6 @@ function cacheSet(docId: string, pages: string[]) {
 export async function getPageTexts(docId: string, base64: string): Promise<string[]> {
   const cached = textCache.get(docId);
   if (cached) {
-    // Refresh recency for LRU eviction.
     textCache.delete(docId);
     textCache.set(docId, cached);
     return cached;
@@ -147,13 +145,12 @@ export function buildContext(pages: string[], query: string, budget = CONTEXT_CH
       if (score <= 0 && chosen.length > 0) break;
       const len = pages[i].length + 12;
       if (used + len > budget) {
-        if (chosen.length === 0) chosen.push(i); // always send at least the best page (truncated below)
+        if (chosen.length === 0) chosen.push(i);
         continue;
       }
       chosen.push(i);
       used += len;
     }
-    // Nothing matched (vague question): fall back to the opening pages.
     if (chosen.length === 0) {
       let u = 0;
       for (let i = 0; i < pages.length && u + pages[i].length < budget; i++) (chosen.push(i), (u += pages[i].length));
@@ -168,46 +165,59 @@ export function buildContext(pages: string[], query: string, budget = CONTEXT_CH
 }
 
 // ---------------------------------------------------------------------------
-// Groq calls
+// Gemini API calls
 // ---------------------------------------------------------------------------
 type ChatMsg = { role: 'system' | 'user' | 'assistant'; content: string };
 
-async function callGroqOnce(model: string, messages: ChatMsg[], maxTokens: number) {
+async function callGeminiOnce(model: string, messages: ChatMsg[], maxTokens: number) {
+  const systemText = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+  const contents = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+
   const body: Record<string, unknown> = {
-    model,
-    messages,
-    temperature: 0.2,
-    max_completion_tokens: maxTokens,
-    response_format: { type: 'json_object' },
+    contents: contents.length ? contents : [{ role: 'user', parts: [{ text: 'Proceed.' }] }],
+    generationConfig: {
+      temperature: 0.2,
+      maxOutputTokens: maxTokens,
+      responseMimeType: 'application/json',
+    },
   };
-  if (model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low';
-  if (model.startsWith('qwen/')) body.reasoning_format = 'hidden';
+  if (systemText) {
+    body.systemInstruction = { parts: [{ text: systemText }] };
+  }
 
   let res: Response;
   try {
-    res = await fetch(GROQ_URL, {
+    res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(60_000),
     });
-  } catch (err: any) {
-    throw new HttpError(502, 'The server could not reach the Groq API. Check your network connection.', 'NETWORK');
+  } catch {
+    throw new HttpError(502, 'The server could not reach the Gemini API. Check your network connection.', 'NETWORK');
   }
 
   const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg: string = data?.error?.message || `Groq request failed (${res.status}).`;
+    const msg: string = data?.error?.message || `Gemini request failed (${res.status}).`;
     const err: any = new Error(msg);
     err.status = res.status;
-    err.code = data?.error?.code;
+    err.code = data?.error?.status;
     err.retryAfter = Number(res.headers.get('retry-after')) || 0;
     throw err;
   }
 
-  const content: string | undefined = data?.choices?.[0]?.message?.content;
+  const content: string | undefined = data?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('');
   if (!content) {
-    const err: any = new Error('Groq returned an empty response.');
+    const err: any = new Error('Gemini returned an empty response.');
     err.status = 502;
     err.retryable = true;
     throw err;
@@ -218,44 +228,41 @@ async function callGroqOnce(model: string, messages: ChatMsg[], maxTokens: numbe
 /** Tries each model in MODELS, retrying transient failures, and returns parsed JSON. */
 export async function askJson(messages: ChatMsg[], maxTokens = 1200): Promise<any> {
   if (!hasApiKey()) {
-    throw new HttpError(503, 'GROQ_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
+    throw new HttpError(503, 'GEMINI_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
   }
 
   let lastErr: any = null;
   for (const model of MODELS) {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const text = await callGroqOnce(model, messages, maxTokens);
+        const text = await callGeminiOnce(model, messages, maxTokens);
         return parseJson(text);
       } catch (err: any) {
         if (err instanceof HttpError) throw err;
         lastErr = err;
         const status = err.status ?? 0;
-        if (status === 401 || status === 403) {
-          throw new HttpError(502, 'Groq rejected the API key. Check GROQ_API_KEY in .env.local.', 'BAD_API_KEY');
+        if (status === 401 || status === 403 || /API_KEY_INVALID/i.test(String(err.message))) {
+          throw new HttpError(502, 'Gemini rejected the API key. Check GEMINI_API_KEY in .env.local.', 'BAD_API_KEY');
         }
-        if (status === 413 || /context|too large|maximum.*tokens/i.test(err.message)) {
-          break; // request too big for this model; try the next one
-        }
-        if (status === 404 || status === 400 && /model/i.test(err.message) && /not|decommission/i.test(err.message)) {
-          break; // model unavailable
+        if (status === 404 || status === 400 && /model|not found/i.test(err.message)) {
+          break;
         }
         const transient = status === 429 || status >= 500 || err.retryable;
-        if (transient && attempt < 2) {
-          const wait = Math.min(8000, (err.retryAfter || attempt + 1) * 1000);
+        if (transient && attempt === 0) {
+          const wait = Math.min(4000, (err.retryAfter || 1) * 1000);
           await new Promise((r) => setTimeout(r, wait));
           continue;
         }
-        if (transient || status === 400) break; // e.g. json_validate_failed: try next model
+        if (transient || status === 400) break;
         throw err;
       }
     }
   }
 
   const status = lastErr?.status;
-  if (status === 429) throw new HttpError(429, 'Groq rate limit reached. Wait a few seconds and try again.', 'RATE_LIMIT');
-  if (status >= 500) throw new HttpError(503, 'Groq is temporarily unavailable. Please try again shortly.', 'UNAVAILABLE');
-  throw new HttpError(502, lastErr?.message || 'All Groq models failed.', 'AI_ERROR');
+  if (status === 429) throw new HttpError(429, 'Gemini rate limit reached. Wait a few seconds and try again.', 'RATE_LIMIT');
+  if (status >= 500) throw new HttpError(503, 'Gemini is temporarily unavailable. Please try again shortly.', 'UNAVAILABLE');
+  throw new HttpError(502, lastErr?.message || 'All Gemini models failed.', 'AI_ERROR');
 }
 
 function parseJson(text: string): any {

@@ -208,11 +208,10 @@ function sendError(res: express.Response, err: any, fallback = 'Unexpected serve
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
-    provider: 'groq',
+    provider: 'gemini',
     hasApiKey: hasApiKey(),
-    hasGeminiKey: gemini.hasGeminiKey(),
-    sttProvider: gemini.hasGeminiKey() ? 'gemini' : 'groq-whisper',
-    ttsProvider: gemini.hasGeminiKey() ? 'gemini' : 'browser',
+    sttProvider: 'gemini',
+    ttsProvider: 'gemini',
     models: MODELS,
   });
 });
@@ -785,7 +784,7 @@ app.delete('/api/chats/:chatId', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Voice: Multilingual Speech-to-Text (Gemini primary, Groq Whisper fallback)
+// Voice: Multilingual Speech-to-Text (Gemini native audio)
 // ---------------------------------------------------------------------------
 app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
   try {
@@ -810,48 +809,19 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
     const doc = typeof documentId === 'string' ? resolveDocument(req.user!, documentId) : undefined;
     const docCtx = doc ? `${doc.name.replace(/\.pdf$/i, '')}\n${doc.summary || ''}`.trim() : undefined;
 
-    // 1. Primary: Gemini native multimodal audio (best for auto-detect & Telugu/Hindi/English code-mixing).
-    if (gemini.hasGeminiKey()) {
-      try {
-        const gRes = await gemini.transcribeWithGemini({
-          audio,
-          mimeType: safeMime,
-          language: shortLang ?? 'auto',
-          romanized: isRoman,
-          documentContext: docCtx,
-        });
-        res.json({
-          text: gRes.text,
-          language: gRes.language,
-          confidence: gRes.confidence,
-          provider: gRes.provider,
-        });
-        return;
-      } catch (err: any) {
-        console.warn('[transcribe:gemini] failed, falling back to Groq Whisper:', err?.message);
-        if (!hasApiKey()) throw err;
-      }
-    }
-
-    // 2. Fallback: Groq Whisper + document-aware transcript cleanup.
-    const result = await insight.transcribeAudio({ audio, mimeType: safeMime, language: shortLang });
-    let finalText = result.text;
-    let finalLang = result.language;
-    if (finalText) {
-      const refined = await insight.refineTranscript({
-        text: finalText,
-        whisperLanguage: finalLang,
-        romanized: isRoman,
-        documentContext: docCtx,
-      });
-      if (refined.text !== finalText) {
-        console.log(`[transcribe] refined="${refined.text.slice(0, 80)}" lang=${refined.language ?? 'none'}`);
-      }
-      finalText = refined.text;
-      finalLang = refined.language;
-    }
-
-    res.json({ text: finalText, language: finalLang, confidence: result.confidence, provider: 'groq-whisper' });
+    const gRes = await gemini.transcribeWithGemini({
+      audio,
+      mimeType: safeMime,
+      language: shortLang ?? 'auto',
+      romanized: isRoman,
+      documentContext: docCtx,
+    });
+    res.json({
+      text: gRes.text,
+      language: gRes.language,
+      confidence: gRes.confidence,
+      provider: gRes.provider,
+    });
   } catch (err) {
     sendError(res, err, 'Could not transcribe the audio.');
   }
@@ -910,7 +880,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       return;
     }
     if (!hasApiKey()) {
-      throw new HttpError(503, 'GROQ_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
+      throw new HttpError(503, 'GEMINI_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
     }
     const existingChat =
       typeof rawChatId === 'string' && rawChatId
@@ -957,7 +927,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
             .catch((err: any) => {
               notes.push(
                 err?.code === 'RATE_LIMIT'
-                  ? 'The diagram is shown with its saved description; a question-specific explanation was skipped because the Groq rate limit was reached.'
+                  ? 'The diagram is shown with its saved description; a question-specific explanation was skipped because the Gemini rate limit was reached.'
                   : `Diagram explanation skipped: ${err?.message || 'vision model unavailable'}`
               );
               return {} as Record<string, string>;
@@ -967,7 +937,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
         ? insight.searchWeb(question, doc.summary || doc.name.replace(/\.pdf$/i, '')).catch((err: any) => {
             notes.push(
               err?.code === 'RATE_LIMIT'
-                ? 'Web search skipped: the Groq rate limit was reached. Try again in a minute.'
+                ? 'Web search skipped: Gemini Search quota is unavailable on this plan/key.'
                 : `Web search skipped: ${err?.message || 'search unavailable'}`
             );
             return null;
@@ -1140,8 +1110,8 @@ const listenPort = (preferredPort: number, attemptsRemaining = 10) => {
 
   server.once('listening', () => {
     console.log(`NeuroQuery AI server listening on http://localhost:${preferredPort}`);
-    console.log(`Data directory: ${DATA_DIR}  ·  Groq models: ${MODELS.join(', ')}`);
-    if (!hasApiKey()) console.warn('GROQ_API_KEY is not set: documents will load, but questions cannot be answered.');
+    console.log(`Data directory: ${DATA_DIR}  ·  Gemini models: ${MODELS.join(', ')}`);
+    if (!hasApiKey()) console.warn('GEMINI_API_KEY is not set: documents will load, but questions cannot be answered.');
   });
 };
 

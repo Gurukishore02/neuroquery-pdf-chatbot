@@ -102,7 +102,7 @@ export const api = {
     request<{ chat: ChatSummary }>(`/api/chats/${encodeURIComponent(chatId)}`, send('PATCH', { title })),
   deleteChat: (chatId: string) => request<{ ok: true }>(`/api/chats/${encodeURIComponent(chatId)}`, send('DELETE')),
 
-  // Voice: Multilingual Speech-to-Text (Gemini native audio primary, Groq Whisper fallback)
+  // Voice: Multilingual Speech-to-Text (Gemini native audio)
   transcribeAudio: (audioBase64: string, mimeType: string, language?: string, documentId?: string, romanized?: boolean) =>
     request<{ text: string; language?: string; confidence?: 'high' | 'low'; provider?: string }>(
       '/api/audio/transcribe',

@@ -68,7 +68,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [ttsRate, setTtsRateState] = useState(getTtsRate);
   const [autoExplain, setAutoExplainState] = useState(getAutoExplain);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'loading-tts' | 'speaking'>('idle');
-  const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
+  const [voiceEngine, setVoiceEngine] = useState<'browser' | 'gemini' | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [voiceMode, setVoiceMode] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
@@ -468,7 +468,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   'Cannot reach the NeuroQuery server. Make sure it is running.'
                 ) : (
                   <>
-                    Answers need a Groq API key. Add <code className="font-mono font-semibold">GROQ_API_KEY</code> to{' '}
+                    Answers need a Gemini API key. Add <code className="font-mono font-semibold">GEMINI_API_KEY</code> to{' '}
                     <code className="font-mono font-semibold">.env.local</code> and restart the server. You can still browse the PDF.
                   </>
                 )}
@@ -491,7 +491,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               />
               <span className="flex-1 truncate">
                 {voiceState === 'listening'
-                  ? voiceEngine === 'whisper'
+                  ? voiceEngine === 'gemini'
                     ? 'Auto-detect listening — speak in any language (stops on silence or click Stop)'
                     : `Listening (${findVoiceLanguage(voiceLang).nativeLabel})…`
                   : voiceState === 'transcribing'
@@ -502,7 +502,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   ? `Speaking (${ttsVoice === 'browser' ? 'Browser' : ttsVoice}${detectedLangLabel ? ` · ${detectedLangLabel}` : ''})…`
                   : `Voice mode active${detectedLangLabel ? ` · ${detectedLangLabel}` : ''} — waiting for answer…`}
               </span>
-              {voiceState === 'listening' && voiceEngine === 'whisper' && (
+              {voiceState === 'listening' && voiceEngine === 'gemini' && (
                 <div className="h-1.5 w-16 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700" aria-hidden title="Microphone level">
                   <div className="h-full rounded-full bg-emerald-500 transition-[width] duration-100" style={{ width: `${Math.round(micLevel * 100)}%` }} />
                 </div>

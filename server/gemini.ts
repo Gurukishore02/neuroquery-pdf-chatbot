@@ -1,10 +1,9 @@
 /**
  * Gemini API integration for high-accuracy multilingual speech-to-text & language detection.
  *
- * Uses native multimodal audio input via generateContent (inlineData). Unlike Whisper alone,
- * Gemini understands code-mixed Indian speech (e.g. Telugu + English / Hindi + English),
- * uses the open document context to spell technical terms right on the first pass, and
- * accurately reports silence with zero hallucinations.
+ * Uses native multimodal audio input via generateContent (inlineData). Gemini understands
+ * code-mixed Indian speech (e.g. Telugu + English / Hindi + English), uses the open document
+ * context to spell technical terms right on the first pass, and accurately reports silence.
  */
 import { HttpError } from './ai.ts';
 

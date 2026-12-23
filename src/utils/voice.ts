@@ -2,11 +2,11 @@
  * Multilingual voice engine:
  *   - TTS (Text-to-Speech): browser window.speechSynthesis (100% free & unlimited, sentence-chunked,
  *     with per-utterance double-fire guard).
- *   - STT (Speech-to-Text): browser SpeechRecognition when supported for a selected language (zero quota),
- *     or MediaRecorder + silence auto-stop (VAD) -> /api/audio/transcribe (Groq Whisper, works in every browser
- *     and returns the detected spoken language!).
+ *   - STT (Speech-to-Text): browser SpeechRecognition for explicit English locales (zero quota),
+ *     or 16 kHz mono WAV + silence auto-stop (VAD) -> /api/audio/transcribe (Gemini native audio, works in every
+ *     browser and returns the detected spoken language!).
  */
-import { detectScriptLang, detectSpeechLang, matchWhisperLanguage } from './languages.ts';
+import { detectScriptLang, detectSpeechLang, matchLanguageName } from './languages.ts';
 import { api } from './api.ts';
 import { stripDataUrl } from './formatters.ts';
 
@@ -336,7 +336,7 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
 }
 
 // ---------------------------------------------------------------------------
-// Speech-to-Text (STT): Browser SpeechRecognition + Groq Whisper fallback
+// Speech-to-Text (STT): Browser SpeechRecognition + Gemini native audio
 // ---------------------------------------------------------------------------
 interface SpeechRecognitionLike {
   lang: string;
@@ -367,15 +367,15 @@ export function hasMediaRecorder(): boolean {
 export interface SttController {
   stop: () => void;
   cancel: () => void;
-  engine: 'browser' | 'whisper';
+  engine: 'browser' | 'gemini';
 }
 
 export interface SttCallbacks {
   onInterim?: (text: string) => void;
   onTranscribing?: () => void;
-  /** Normalized microphone volume (0-1) while recording with Whisper. */
+  /** Normalized microphone volume (0-1) while recording for Gemini STT. */
   onLevel?: (level: number) => void;
-  /** `detectedLang` is the matched BCP-47 code (e.g. "te-IN") when Whisper auto-detects the language. */
+  /** `detectedLang` is the matched BCP-47 code (e.g. "te-IN") when Gemini auto-detects the language. */
   onResult: (text: string, detectedLang?: string, confidence?: 'high' | 'low') => void;
   onError: (message: string) => void;
   onEnd?: () => void;
@@ -398,7 +398,7 @@ function preferredRecorderMime(): string {
   return '';
 }
 
-/** Downsamples float32 PCM samples to 16 kHz mono 16-bit PCM WAV (Whisper's native format). */
+/** Downsamples float32 PCM samples to 16 kHz mono 16-bit PCM WAV for crisp STT accuracy. */
 function encodeWav16k(chunks: Float32Array[], inputSampleRate: number): Blob {
   let total = 0;
   for (const c of chunks) total += c.length;
@@ -442,10 +442,10 @@ function encodeWav16k(chunks: Float32Array[], inputSampleRate: number): Blob {
 
 /**
  * Records clean 16 kHz mono WAV audio (echo cancellation, noise suppression, auto gain control,
- * silence-detection auto-stop) and transcribes via Groq Whisper (/api/audio/transcribe).
+ * silence-detection auto-stop) and transcribes via Gemini native audio (/api/audio/transcribe).
  * Works in all browsers and returns the detected spoken language.
  */
-export async function startWhisperStt(langCode: string, cb: SttCallbacks, documentId?: string, romanized?: boolean): Promise<SttController> {
+export async function startGeminiStt(langCode: string, cb: SttCallbacks, documentId?: string, romanized?: boolean): Promise<SttController> {
   if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is not available in this browser.');
   }
@@ -519,8 +519,8 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
       const cleanText = String(res.text || '').trim();
       if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
         const scriptLang = detectScriptLang(cleanText);
-        const whisperLang = matchWhisperLanguage(res.language)?.code;
-        const detected = scriptLang || whisperLang;
+        const apiLang = matchLanguageName(res.language)?.code;
+        const detected = scriptLang || apiLang;
         cb.onResult(cleanText, detected, res.confidence);
       } else {
         cb.onError('Could not hear any clear speech. Speak closer to the microphone and try again.');
@@ -575,7 +575,7 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
       maxTimer = setTimeout(safeStop, 30_000);
 
       return {
-        engine: 'whisper',
+        engine: 'gemini',
         stop: safeStop,
         cancel: () => {
           cancelled = true;
@@ -621,7 +621,7 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
       if (cancelled) return;
       const cleanText = String(res.text || '').trim();
       if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
-        cb.onResult(cleanText, detectScriptLang(cleanText) || matchWhisperLanguage(res.language)?.code, res.confidence);
+        cb.onResult(cleanText, detectScriptLang(cleanText) || matchLanguageName(res.language)?.code, res.confidence);
       } else {
         cb.onError('Could not hear any clear speech. Please try again.');
       }
@@ -634,7 +634,7 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
   maxTimer = setTimeout(safeStop, 30_000);
   recorder.start(250);
   return {
-    engine: 'whisper',
+    engine: 'gemini',
     stop: safeStop,
     cancel: () => {
       cancelled = true;
@@ -645,9 +645,9 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
 
 /**
  * Starts multilingual Speech-to-Text:
- *  - Uses zero-quota Browser SpeechRecognition when a specific language is selected and supported.
- *  - Uses Groq Whisper (clean 16 kHz WAV, best auto-language detection + silence auto-stop) when language is "auto"
- *    or if Browser SpeechRecognition is unavailable.
+ *  - Uses zero-quota Browser SpeechRecognition when an explicit English locale is selected and supported.
+ *  - Uses Gemini native audio (clean 16 kHz WAV, best auto-language detection + Tenglish/Hinglish + silence auto-stop)
+ *    for Auto-detect, Romanized modes, non-English languages, or unsupported browsers.
  */
 export async function startStt(langCode: string, cb: SttCallbacks, documentId?: string, romanized?: boolean): Promise<SttController> {
   const Ctor = getSpeechRecognitionCtor();
@@ -688,10 +688,10 @@ export async function startStt(langCode: string, cb: SttCallbacks, documentId?: 
       if (cancelled || fallingBack) return;
       if (e.error === 'aborted') return;
       if (e.error === 'language-not-supported' && hasMediaRecorder()) {
-        // Automatically switch to Groq Whisper when the browser doesn't support the chosen language.
+        // Automatically switch to Gemini native audio when the browser doesn't support the chosen language.
         fallingBack = true;
         try { rec.abort(); } catch { /* ignore */ }
-        startWhisperStt(langCode, cb, documentId, romanized)
+        startGeminiStt(langCode, cb, documentId, romanized)
           .then((ctrl) => {
             if (cancelled) ctrl.cancel();
             else fallbackCtrl = ctrl;
@@ -751,5 +751,5 @@ export async function startStt(langCode: string, cb: SttCallbacks, documentId?: 
     };
   }
 
-  return startWhisperStt(langCode, cb, documentId, romanized);
+  return startGeminiStt(langCode, cb, documentId, romanized);
 }

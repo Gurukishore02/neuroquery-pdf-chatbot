@@ -9,7 +9,7 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
-      - key: GROQ_API_KEY
+      - key: GEMINI_API_KEY
         sync: false
       # To keep accounts and uploaded PDFs across restarts (requires a paid Starter plan + Disk):
       # 1. Change plan above to `starter`

@@ -50,10 +50,10 @@ export function findVoiceLanguage(code: string): VoiceLanguage {
 }
 
 /**
- * Matches a language returned by Groq Whisper (e.g. "telugu", "english", "te", "hi")
+ * Matches a language name/code returned by Gemini STT (e.g. "telugu", "english", "te", "hi")
  * to our VoiceLanguage entry so answers and TTS match the detected spoken language.
  */
-export function matchWhisperLanguage(raw?: string): VoiceLanguage | undefined {
+export function matchLanguageName(raw?: string): VoiceLanguage | undefined {
   if (!raw) return undefined;
   const norm = raw.trim().toLowerCase();
   if (!norm) return undefined;

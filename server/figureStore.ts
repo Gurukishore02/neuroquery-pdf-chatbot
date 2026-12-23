@@ -108,7 +108,7 @@ export function deleteFigures(documentId: string) {
 }
 
 // ---------------------------------------------------------------------------
-// Background description queue (sequential, to respect Groq rate limits)
+// Background description queue (sequential, to respect Gemini rate limits)
 // ---------------------------------------------------------------------------
 const MAX_RATE_LIMIT_RETRIES = 3;
 const queue: { documentId: string; pageTexts: string[]; retries: number }[] = [];

@@ -9,7 +9,7 @@ Ask questions about a PDF and get answers grounded strictly in its text, with cl
 - **Chat:** answers explain the document clearly with a practical example, cite page numbers and quote the source; the PDF viewer jumps to and highlights the cited passage.
 - **Diagrams and images:** charts, diagrams, photos and scanned pages inside the PDF are extracted, described by a vision model (so they are searchable), shown in the chat when relevant, explained, and outlined in the PDF viewer.
 - **Web comparison:** with "Web on", each answer also searches the internet and shows a "Document vs. web" comparison (agrees / differs / adds context) with clickable source links. Turn it off for document-only answers.
-- **Multilingual voice (STT / TTS / Voice Mode):** pick **Auto-detect**, **Tenglish (`abc`)**, **Hinglish**, or 20+ languages directly in the chat bar. Uses **Gemini (`gemini-3.5-flash-lite`)** native multimodal audio for STT (falling back to **Groq Whisper**) and **Gemini Native TTS (`gemini-2.5-flash-preview-tts`)** with selectable male/female voices and speed control (falling back automatically to free unlimited browser `speechSynthesis`). **Voice mode** runs hands-free Speech-to-Speech.
+- **Multilingual voice (STT / TTS / Voice Mode / Explain):** pick **Auto-detect**, **Tenglish (`abc`)**, **Hinglish**, or 20+ languages directly in the chat bar. Uses **Gemini (`gemini-3.5-flash-lite`)** native multimodal audio for STT, **Gemini Native TTS (`gemini-2.5-flash-preview-tts`)** with selectable male/female voices and speed control (automatic browser `speechSynthesis` fallback), an always-visible **Explain** button on every answer, an **Auto-explain on/off** toggle, and hands-free **Voice mode**.
 - **Accuracy analytics:** every answer gets an accuracy score (0-100) built from: *document evidence* (the server checks that the quoted excerpt really appears word-for-word on the cited page), *web consensus* (how many sources back the web side) and *agreement* (share of compared facts that match). A fact-check lists each key fact as the document vs. the web states it (match / partly matches / conflict / document only / web only, with source links), plus a recommended **best answer** labelled document, web or both (`server/accuracy.ts`).
 - **Export chat to PDF:** "Export PDF" in the chat toolbar downloads a styled report of the conversation: questions, answers, examples, verified quotes with page numbers, diagrams, accuracy analytics and web sources as clickable links (`server/exportPdf.ts`; Latin and Telugu fonts are bundled).
 - **Upload formats:** PDF, Word (`.docx`), Excel (`.xlsx`), PowerPoint (`.pptx`), JPG and PNG, up to 50 MB. Everything that is not a PDF is converted to PDF on upload (`server/convert.ts`, `server/convertOffice.ts`), so citations, the viewer, highlighting, diagrams and export work the same for every format:
@@ -30,17 +30,21 @@ Ask questions about a PDF and get answers grounded strictly in its text, with cl
   - `server/auth.ts`: scrypt password hashing and HttpOnly session cookies.
   - `server/ai.ts`: extracts text from each PDF page and picks the pages most relevant to the question.
   - `server/figures.ts` + `server/figureStore.ts`: extract embedded images with their page positions, store them in `DATA_DIR/figures/`, and describe them in the background with a vision model.
-  - `server/insight.ts`: the answer pipeline on [Groq](https://groq.com): vision model explains relevant diagrams, a search-enabled model gathers web findings, and a final model writes the structured answer (explanation, example, citations, document-vs-web comparison). Each step falls back to another model on rate limits, and the web/diagram steps are skipped (with a note) rather than failing the answer.
+  - `server/gemini.ts`: Gemini native multimodal Speech-to-Text (`gemini-3.5-flash-lite`), language-aware spoken explanations, and Gemini Native TTS (`gemini-2.5-flash-preview-tts`).
+  - `server/insight.ts`: the answer pipeline on [Google Gemini](https://aistudio.google.com): vision model explains relevant diagrams, Google Search grounding gathers web findings, and Gemini writes the structured answer (explanation, example, citations, document-vs-web comparison). Each step falls back to another model on rate limits, and the web/diagram steps are skipped (with a note) rather than failing the answer.
 
-### Groq models and limits
+### Gemini models
 
 | Step | Default model(s) | Override |
 |---|---|---|
-| Diagram reading (vision) | `qwen/qwen3.8-27b` | `GROQ_VISION_MODEL` |
-| Web search | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` | `GROQ_SEARCH_MODEL` |
-| Final answer | `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b` | `GROQ_ANSWER_MODEL` |
+| Upload summary | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | `GEMINI_MODEL` |
+| Diagram reading (vision) | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | `GEMINI_VISION_MODEL` |
+| Web search (grounding) | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | `GEMINI_SEARCH_MODEL` |
+| Final answer | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | `GEMINI_ANSWER_MODEL` |
+| Voice STT | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | `GEMINI_STT_MODEL` |
+| Voice TTS | `gemini-2.5-flash-preview-tts` | `GEMINI_TTS_MODEL` |
 
-Groq's free tier allows about 8,000 tokens per minute and ~100 requests per day per model; one web search uses most of a minute's budget. For demos or real users, use Groq's paid Developer tier.
+*(Note: Google Search grounding requires Search grounding quota / billing enabled in Google AI Studio; on free-tier keys without it, web search is skipped gracefully with a note and document answers continue normally.)*
 
 Limitation: diagrams drawn as vector graphics (lines and shapes rather than an embedded image) are not extracted as separate figures; their text labels are still searchable and they are visible in the PDF viewer.
 
@@ -52,9 +56,9 @@ Limitation: diagrams drawn as vector graphics (lines and shapes rather than an e
    ```bash
    npm install
    ```
-2. Create `.env.local` with your Groq API key (see `.env.example` for all options):
+2. Create `.env.local` with your Gemini API key (see `.env.example` for all options):
    ```
-   GROQ_API_KEY=gsk_...
+   GEMINI_API_KEY=AIza...
    ```
 3. Start the dev server and open http://localhost:3000, then create an account:
    ```bash
@@ -97,7 +101,7 @@ The app is a single Node server that stores data on disk, so it needs a host wit
 | Build command | `npm install && npm run build` |
 | Start command | `npm start` |
 | Node version | 22.18+ |
-| Environment | `GROQ_API_KEY` (required), `DATA_DIR` pointing at the persistent disk |
+| Environment | `GEMINI_API_KEY` (required), `DATA_DIR` pointing at the persistent disk |
 
 - **Render:** add a Disk (e.g. mounted at `/var/data`) and set `DATA_DIR=/var/data`. Free instances have no disk, so accounts would be lost on every restart.
 - **Railway:** attach a Volume and set `DATA_DIR` to its mount path.
@@ -108,4 +112,4 @@ The app is a single Node server that stores data on disk, so it needs a host wit
 ## Notes
 
 - Scanned (image-only) PDFs have no selectable text; their pages are extracted as images and described/transcribed in the background by the vision model so they become searchable once processed (set `DESCRIBE_SAMPLE_FIGURES=true` to also pre-describe built-in sample figures on startup).
-- Per-user rate limits protect the Groq quota: `RATE_LIMIT_CHAT`, `RATE_LIMIT_UPLOAD`, `RATE_LIMIT_AUTH` (per minute).
+- Per-user rate limits protect your Gemini quota: `RATE_LIMIT_CHAT`, `RATE_LIMIT_UPLOAD`, `RATE_LIMIT_AUTH`, `RATE_LIMIT_VOICE` (per minute).
