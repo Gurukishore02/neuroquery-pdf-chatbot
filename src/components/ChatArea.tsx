@@ -24,9 +24,9 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, WebFindings } from '../types.ts';
-import { getRomanized, getVoiceLang, getWebSearch, setRomanized, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
+import { getRomanized, getTtsRate, getTtsVoice, getVoiceLang, getWebSearch, setRomanized, setTtsRate, setTtsVoice, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
 import { findVoiceLanguage, VOICE_LANGUAGES } from '../utils/languages.ts';
-import { speakText, startStt, stopSpeaking, type SttController } from '../utils/voice.ts';
+import { speakText, startStt, stopSpeaking, TTS_RATES, TTS_VOICES, type SttController } from '../utils/voice.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { AccuracyPanel } from './AccuracyPanel.tsx';
 import { displayName, safeHttpUrl } from '../utils/formatters.ts';
@@ -63,7 +63,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [webOn, setWebOn] = useState(getWebSearch);
   const [voiceLang, setVoiceLangState] = useState(getVoiceLang);
   const [romanized, setRomanizedState] = useState(getRomanized);
-  const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'speaking'>('idle');
+  const [ttsVoice, setTtsVoiceState] = useState(getTtsVoice);
+  const [ttsRate, setTtsRateState] = useState(getTtsRate);
+  const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'loading-tts' | 'speaking'>('idle');
   const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [voiceMode, setVoiceMode] = useState(false);
@@ -80,6 +82,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const voiceModeRef = useRef(false);
   const voiceLangRef = useRef(voiceLang);
   const romanizedRef = useRef(romanized);
+  const ttsVoiceRef = useRef(ttsVoice);
+  const ttsRateRef = useRef(ttsRate);
   const wasAskingRef = useRef(false);
   const lastSpokenIdRef = useRef<string | null>(null);
   const onAskRef = useRef(onAsk);
@@ -94,6 +98,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   useEffect(() => {
     romanizedRef.current = romanized;
   }, [romanized]);
+  useEffect(() => {
+    ttsVoiceRef.current = ttsVoice;
+  }, [ttsVoice]);
+  useEffect(() => {
+    ttsRateRef.current = ttsRate;
+  }, [ttsRate]);
   useEffect(() => {
     onAskRef.current = onAsk;
   }, [onAsk]);
@@ -134,6 +144,19 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     });
   };
 
+  const changeTtsVoice = (v: string) => {
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    setVoiceState((s) => (s === 'speaking' || s === 'loading-tts' ? 'idle' : s));
+    setTtsVoiceState(v);
+    setTtsVoice(v);
+  };
+
+  const changeTtsRate = (r: number) => {
+    setTtsRateState(r);
+    setTtsRate(r);
+  };
+
   const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string) => {
     if (speakingMsgId === m.id && !loopAfter) {
       stopSpeaking();
@@ -147,6 +170,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
     const preferred = romanizedRef.current && !/[\u0900-\u0DFF]/.test(fullText) ? 'en-IN' : langOverride || voiceLangRef.current;
     const { lang, matchedVoice } = speakText(fullText, preferred, {
+      voice: ttsVoiceRef.current,
+      rate: ttsRateRef.current,
+      romanized: romanizedRef.current,
+      onLoading: () => {
+        setSpeakingMsgId(m.id);
+        setVoiceState('loading-tts');
+      },
       onStart: () => {
         setSpeakingMsgId(m.id);
         setVoiceState('speaking');
@@ -162,7 +192,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       },
       onError: (msg) => setVoiceNotice(msg),
     });
-    if (!matchedVoice) {
+    if (ttsVoiceRef.current === 'browser' && !matchedVoice) {
       setVoiceNotice(`No ${findVoiceLanguage(lang).label} voice is installed on this device; using the default voice.`);
     }
   };
@@ -267,7 +297,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       sttRef.current?.stop();
       return;
     }
-    if (voiceState === 'speaking') {
+    if (voiceState === 'speaking' || voiceState === 'loading-tts') {
       stopSpeaking();
       setSpeakingMsgId(null);
       setVoiceState('idle');
@@ -403,7 +433,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     ? 'animate-pulse bg-red-500'
                     : voiceState === 'speaking'
                     ? 'animate-pulse bg-emerald-500'
-                    : voiceState === 'transcribing'
+                    : voiceState === 'transcribing' || voiceState === 'loading-tts'
                     ? 'animate-pulse bg-amber-500'
                     : 'bg-zinc-400'
                 }`}
@@ -415,8 +445,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     : `Listening (${findVoiceLanguage(voiceLang).nativeLabel})…`
                   : voiceState === 'transcribing'
                   ? 'Auto-detecting language & transcribing…'
+                  : voiceState === 'loading-tts'
+                  ? `Generating natural voice (${ttsVoice})…`
                   : voiceState === 'speaking'
-                  ? `Speaking answer aloud${detectedLangLabel ? ` (${detectedLangLabel})` : ''}…`
+                  ? `Speaking (${ttsVoice === 'browser' ? 'Browser' : ttsVoice}${detectedLangLabel ? ` · ${detectedLangLabel}` : ''})…`
                   : `Voice mode active${detectedLangLabel ? ` · ${detectedLangLabel}` : ''} — waiting for answer…`}
               </span>
               {voiceState === 'listening' && voiceEngine === 'whisper' && (
@@ -500,6 +532,48 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             >
               <span>{romanized ? 'Tenglish (abc)' : 'Native script'}</span>
             </button>
+
+            <label
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-600 transition-colors hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700"
+              title="Choose natural Gemini voice or local browser voice"
+            >
+              <Volume2 className="h-3.5 w-3.5 flex-shrink-0 text-zinc-400" />
+              <select
+                value={ttsVoice}
+                onChange={(e) => changeTtsVoice(e.target.value)}
+                aria-label="Voice"
+                className="max-w-[132px] cursor-pointer bg-transparent text-xs font-medium text-zinc-700 focus:outline-none dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <optgroup label="Natural (Gemini)">
+                  {TTS_VOICES.filter((v) => v.group === 'Natural (Gemini)').map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Local (Unlimited)">
+                  {TTS_VOICES.filter((v) => v.group === 'Local (Unlimited)').map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </label>
+
+            <select
+              value={String(ttsRate)}
+              onChange={(e) => changeTtsRate(Number(e.target.value))}
+              aria-label="Voice speed"
+              title="Playback speed"
+              className="h-7 cursor-pointer rounded-md border border-zinc-200 bg-white px-1.5 text-xs font-medium text-zinc-600 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+            >
+              {TTS_RATES.map((r) => (
+                <option key={r} value={String(r)}>
+                  {r}x
+                </option>
+              ))}
+            </select>
 
             {detectedLangLabel && voiceLang === 'auto' && (
               <span className="badge border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300" title="Language detected from your last voice input">

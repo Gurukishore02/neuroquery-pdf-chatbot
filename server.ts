@@ -212,6 +212,7 @@ app.get('/api/health', (_req, res) => {
     hasApiKey: hasApiKey(),
     hasGeminiKey: gemini.hasGeminiKey(),
     sttProvider: gemini.hasGeminiKey() ? 'gemini' : 'groq-whisper',
+    ttsProvider: gemini.hasGeminiKey() ? 'gemini' : 'browser',
     models: MODELS,
   });
 });
@@ -853,6 +854,27 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
     res.json({ text: finalText, language: finalLang, confidence: result.confidence, provider: 'groq-whisper' });
   } catch (err) {
     sendError(res, err, 'Could not transcribe the audio.');
+  }
+});
+
+// Natural Text-to-Speech via Gemini Native TTS (falls back to browser speechSynthesis on client).
+app.post('/api/audio/speak', voiceLimiter, async (req, res) => {
+  try {
+    const { text, voice, romanized } = req.body ?? {};
+    if (typeof text !== 'string' || !text.trim()) {
+      res.status(400).json({ error: 'Text is required.' });
+      return;
+    }
+    const { wav } = await gemini.synthesizeWithGemini({
+      text,
+      voice: typeof voice === 'string' ? voice : undefined,
+      romanized: romanized === true,
+    });
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(wav);
+  } catch (err) {
+    sendError(res, err, 'Could not synthesize speech.');
   }
 });
 

@@ -11,9 +11,32 @@ import { api } from './api.ts';
 import { stripDataUrl } from './formatters.ts';
 
 // ---------------------------------------------------------------------------
-// Text-to-Speech (TTS)
+// Text-to-Speech (TTS): Gemini Native TTS (natural human-like) + Browser fallback
 // ---------------------------------------------------------------------------
+export interface TtsVoiceOption {
+  id: string;
+  label: string;
+  group: 'Natural (Gemini)' | 'Local (Unlimited)';
+}
+
+export const TTS_VOICES: TtsVoiceOption[] = [
+  { id: 'Kore', label: 'Kore · Female (Warm)', group: 'Natural (Gemini)' },
+  { id: 'Aoede', label: 'Aoede · Female (Soft)', group: 'Natural (Gemini)' },
+  { id: 'Zephyr', label: 'Zephyr · Female (Bright)', group: 'Natural (Gemini)' },
+  { id: 'Leda', label: 'Leda · Female (Clear)', group: 'Natural (Gemini)' },
+  { id: 'Puck', label: 'Puck · Male (Friendly)', group: 'Natural (Gemini)' },
+  { id: 'Charon', label: 'Charon · Male (Deep)', group: 'Natural (Gemini)' },
+  { id: 'Fenrir', label: 'Fenrir · Male (Strong)', group: 'Natural (Gemini)' },
+  { id: 'Orus', label: 'Orus · Male (Calm)', group: 'Natural (Gemini)' },
+  { id: 'browser', label: 'Browser voice (Free)', group: 'Local (Unlimited)' },
+];
+
+export const TTS_RATES = [0.85, 1, 1.25, 1.5] as const;
+
 let speechSession = 0;
+let activeAudio: HTMLAudioElement | null = null;
+let activeAudioUrl: string | null = null;
+let activeTtsAbort: AbortController | null = null;
 
 export function hasTts(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
@@ -69,16 +92,35 @@ function pickVoice(targetLang: string): SpeechSynthesisVoice | undefined {
   if (!voices.length) return undefined;
   const want = targetLang.toLowerCase();
   const base = want.split('-')[0];
-  return (
-    voices.find((v) => v.lang.toLowerCase() === want) ||
-    voices.find((v) => v.lang.toLowerCase().startsWith(`${base}-`)) ||
-    voices.find((v) => v.lang.toLowerCase() === base) ||
-    undefined
-  );
+  // Prefer Microsoft/Google natural online voices over older robotic OS voices.
+  const isNatural = (v: SpeechSynthesisVoice) => /natural|neural|google/i.test(v.name);
+  const pool = [
+    ...voices.filter((v) => v.lang.toLowerCase() === want),
+    ...voices.filter((v) => v.lang.toLowerCase().startsWith(`${base}-`)),
+    ...voices.filter((v) => v.lang.toLowerCase() === base),
+  ];
+  return pool.find(isNatural) || pool[0] || undefined;
 }
 
 export function stopSpeaking() {
   speechSession++;
+  if (activeTtsAbort) {
+    activeTtsAbort.abort();
+    activeTtsAbort = null;
+  }
+  if (activeAudio) {
+    try {
+      activeAudio.pause();
+      activeAudio.src = '';
+    } catch {
+      /* ignore */
+    }
+    activeAudio = null;
+  }
+  if (activeAudioUrl) {
+    URL.revokeObjectURL(activeAudioUrl);
+    activeAudioUrl = null;
+  }
   if (hasTts()) {
     try {
       window.speechSynthesis.cancel();
@@ -88,25 +130,29 @@ export function stopSpeaking() {
   }
 }
 
-export function speakText(
-  text: string,
-  preferredLang: string,
-  opts: { onStart?: () => void; onEnd?: () => void; onError?: (message: string) => void } = {}
-): { lang: string; matchedVoice: boolean } {
+export interface SpeakOptions {
+  voice?: string; // Gemini voice name or "browser"
+  rate?: number;
+  romanized?: boolean;
+  onLoading?: () => void;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onError?: (message: string) => void;
+}
+
+function speakWithBrowser(text: string, preferredLang: string, rate: number, session: number, opts: SpeakOptions): { lang: string; matchedVoice: boolean } {
   if (!hasTts()) {
     opts.onError?.('Text-to-speech is not supported in this browser.');
+    opts.onEnd?.();
     return { lang: preferredLang, matchedVoice: false };
   }
   const wasBusy = window.speechSynthesis.speaking || window.speechSynthesis.pending;
-  stopSpeaking();
-  const session = speechSession;
   const lang = detectSpeechLang(text, preferredLang);
   const chunks = splitSpeechChunks(text);
   if (!chunks.length) {
     opts.onEnd?.();
     return { lang, matchedVoice: true };
   }
-
   const voice = pickVoice(lang);
   opts.onStart?.();
 
@@ -127,7 +173,7 @@ export function speakText(
     const utt = new SpeechSynthesisUtterance(chunks[index++]);
     utt.lang = voice?.lang || lang;
     if (voice) utt.voice = voice;
-    utt.rate = 1;
+    utt.rate = rate;
     let advanced = false;
     const advance = () => {
       if (advanced || session !== speechSession) return;
@@ -145,11 +191,80 @@ export function speakText(
     window.speechSynthesis.speak(utt);
   };
 
-  // Chromium can glitch or double-fire if speak() runs synchronously right after cancel().
   if (wasBusy) setTimeout(speakNext, 40);
   else speakNext();
-
   return { lang, matchedVoice: Boolean(voice) || lang.startsWith('en') };
+}
+
+/**
+ * Plays natural speech via Gemini Native TTS (`voice` = "Kore", "Puck", etc.), automatically falling
+ * back to browser `speechSynthesis` if Gemini is unavailable or if `voice` === "browser".
+ */
+export function speakText(text: string, preferredLang: string, opts: SpeakOptions = {}): { lang: string; matchedVoice: boolean } {
+  stopSpeaking();
+  const session = speechSession;
+  const voice = opts.voice || 'Kore';
+  const rate = opts.rate || 1;
+  const lang = detectSpeechLang(text, preferredLang);
+
+  if (voice === 'browser') {
+    return speakWithBrowser(text, preferredLang, rate, session, opts);
+  }
+
+  const controller = new AbortController();
+  activeTtsAbort = controller;
+  opts.onLoading?.();
+
+  api
+    .synthesizeSpeech(text, voice, opts.romanized, controller.signal)
+    .then((blob) => {
+      if (session !== speechSession) return;
+      activeTtsAbort = null;
+      const url = URL.createObjectURL(blob);
+      activeAudioUrl = url;
+      const audio = new Audio(url);
+      audio.playbackRate = rate;
+      activeAudio = audio;
+      let done = false;
+      const cleanup = () => {
+        if (done) return;
+        done = true;
+        if (activeAudio === audio) activeAudio = null;
+        if (activeAudioUrl === url) {
+          URL.revokeObjectURL(url);
+          activeAudioUrl = null;
+        }
+        if (session === speechSession) opts.onEnd?.();
+      };
+      audio.onplay = () => {
+        if (session === speechSession) opts.onStart?.();
+      };
+      audio.onended = cleanup;
+      audio.onerror = () => {
+        if (done) return;
+        done = true;
+        if (session !== speechSession) return;
+        speakWithBrowser(text, preferredLang, rate, session, opts);
+      };
+      audio.play().catch(() => {
+        if (done || session !== speechSession) return;
+        done = true;
+        opts.onError?.('Browser blocked autoplay — click Listen to play audio.');
+        opts.onEnd?.();
+      });
+    })
+    .catch((err: any) => {
+      if (err?.name === 'AbortError' || session !== speechSession) return;
+      activeTtsAbort = null;
+      opts.onError?.(
+        err?.code === 'RATE_LIMIT' || err?.code === 'NO_API_KEY'
+          ? 'Using browser voice (Gemini TTS limit/key unavailable).'
+          : 'Gemini voice unavailable — using browser voice.'
+      );
+      speakWithBrowser(text, preferredLang, rate, session, opts);
+    });
+
+  return { lang, matchedVoice: true };
 }
 
 // ---------------------------------------------------------------------------

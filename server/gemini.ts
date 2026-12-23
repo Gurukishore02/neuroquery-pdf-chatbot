@@ -15,6 +15,19 @@ export const GEMINI_STT_MODELS = (process.env.GEMINI_STT_MODEL || 'gemini-3.5-fl
   .map((m) => m.trim())
   .filter(Boolean);
 
+export const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim();
+
+export const GEMINI_VOICES = [
+  'Kore',
+  'Aoede',
+  'Zephyr',
+  'Leda',
+  'Puck',
+  'Charon',
+  'Fenrir',
+  'Orus',
+] as const;
+
 export function hasGeminiKey(): boolean {
   const key = process.env.GEMINI_API_KEY;
   return Boolean(key && key.trim() && !key.includes('your_gemini_api_key'));
@@ -163,4 +176,109 @@ export async function transcribeWithGemini(input: {
   }
 
   throw lastErr ?? new HttpError(502, 'Gemini transcription failed.', 'AI_ERROR');
+}
+
+// ---------------------------------------------------------------------------
+// Gemini Native Text-to-Speech (TTS)
+// ---------------------------------------------------------------------------
+function stripMarkdownForTts(text: string): string {
+  return String(text || '')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^[-*•]\s+/gm, '')
+    .replace(/\n{2,}/g, '. ')
+    .replace(/\n/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/** Wraps raw 16-bit signed little-endian mono PCM (e.g. from Gemini TTS) into a standard playable WAV Buffer. */
+function pcmToWav(pcm: Buffer, sampleRate = 24000): Buffer {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
+  header.writeUInt16LE(2, 32); // block align
+  header.writeUInt16LE(16, 34); // bits per sample
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+export async function synthesizeWithGemini(input: {
+  text: string;
+  voice?: string;
+  romanized?: boolean;
+}): Promise<{ wav: Buffer; voice: string }> {
+  if (!hasGeminiKey()) {
+    throw new HttpError(503, 'GEMINI_API_KEY is not configured.', 'NO_API_KEY');
+  }
+  const cleanText = stripMarkdownForTts(input.text).slice(0, 1800);
+  if (!cleanText) {
+    throw new HttpError(400, 'No readable text provided.');
+  }
+  const voice = GEMINI_VOICES.includes(input.voice as any) ? input.voice! : 'Kore';
+  const styleHint = input.romanized
+    ? 'Read this naturally in a warm, clear Indian-accented voice (it may contain Telugu/Hindi words written in English letters, like Tenglish/Hinglish):'
+    : 'Read this naturally in a warm, clear voice:';
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `${GEMINI_BASE}/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: `${styleHint}\n${cleanText}` }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: voice },
+              },
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(30_000),
+      }
+    );
+  } catch {
+    throw new HttpError(502, 'Could not reach Gemini TTS service.', 'NETWORK');
+  }
+
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.error?.message || `Gemini TTS failed (${res.status}).`;
+    if (res.status === 401 || res.status === 403) {
+      throw new HttpError(502, 'Gemini rejected the API key. Check GEMINI_API_KEY.', 'BAD_API_KEY');
+    }
+    throw new HttpError(
+      res.status === 429 ? 429 : 502,
+      res.status === 429 ? 'Gemini voice quota reached; falling back to browser voice.' : msg,
+      res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
+    );
+  }
+
+  const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+  if (!inline?.data) {
+    throw new HttpError(502, 'Gemini TTS returned no audio data.', 'AI_ERROR');
+  }
+  const raw = Buffer.from(inline.data, 'base64');
+  const mime = String(inline.mimeType || '');
+  const rateMatch = mime.match(/rate=(\d+)/i);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+  const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, sampleRate);
+  console.log(`[tts:gemini] model=${GEMINI_TTS_MODEL} voice=${voice} chars=${cleanText.length} bytes=${wav.length} rate=${sampleRate}`);
+  return { wav, voice };
 }

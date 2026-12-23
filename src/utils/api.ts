@@ -109,6 +109,23 @@ export const api = {
       send('POST', { audioBase64, mimeType, language, documentId, romanized: romanized ?? getRomanized() })
     ),
 
+  // Voice: Natural Text-to-Speech (Gemini Native TTS WAV audio)
+  synthesizeSpeech: async (text: string, voice: string, romanized?: boolean, signal?: AbortSignal): Promise<Blob> => {
+    const res = await fetch(apiUrl('/api/audio/speak'), {
+      method: 'POST',
+      credentials: API_BASE ? 'include' : 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, voice, romanized: romanized ?? getRomanized() }),
+      signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      if (res.status === 401 && data?.code === 'UNAUTHENTICATED') window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      throw new ApiError(data?.error || `TTS request failed (${res.status}).`, res.status, data?.code);
+    }
+    return res.blob();
+  },
+
   // Chat
   ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal, languageOverride?: string) => {
     const lang = findVoiceLanguage(languageOverride || getVoiceLang());
