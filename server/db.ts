@@ -1,138 +1,412 @@
 /**
- * Persistence: SQLite (Node's built-in node:sqlite, no native dependency) + PDF files on disk.
+ * Persistence layer supporting two backends seamlessly:
  *
- * DATA_DIR (default ./data) holds:
- *   neuroquery.db          users, sessions, documents, chat messages
- *   uploads/<userId>/*.pdf uploaded PDF files
- * On a host, mount a persistent disk/volume at DATA_DIR so accounts survive redeploys.
+ *   1. PostgreSQL (recommended for Render / Supabase / production):
+ *      Enabled automatically when DATABASE_URL is set.
+ *      Stores all tables AND uploaded PDF/figure binaries (file_blobs) persistently
+ *      so accounts, chats, and documents survive Render free-tier sleeps and redeploys.
+ *
+ *   2. Local SQLite fallback (zero-config local development):
+ *      Used when DATABASE_URL is not set.
+ *      DATA_DIR (default ./data) holds neuroquery.db + uploads/ + figures/.
  */
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'fs';
 import path from 'path';
+import pg from 'pg';
 
 export const DATA_DIR = path.resolve(process.env.DATA_DIR || 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-export const db = new DatabaseSync(path.join(DATA_DIR, 'neuroquery.db'));
+const DATABASE_URL = process.env.DATABASE_URL?.trim() || '';
+export const IS_POSTGRES = Boolean(DATABASE_URL);
+export const DB_KIND: 'postgres' | 'sqlite' = IS_POSTGRES ? 'postgres' : 'sqlite';
 
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
+// Return PostgreSQL BIGINT (OID 20: timestamps, COUNT(*), SUM(...), file sizes) as JS numbers.
+// Safe for all NeuroQuery values (Date.now() ~ 1.7e12 << Number.MAX_SAFE_INTEGER ~ 9e15).
+pg.types.setTypeParser(20, (v: string) => Number(v));
 
-  CREATE TABLE IF NOT EXISTS users (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL,
-    email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    created_at    INTEGER NOT NULL
-  );
+let sqliteDb: DatabaseSync | null = null;
+let pgPool: pg.Pool | null = null;
 
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+if (IS_POSTGRES) {
+  const isLocal = /localhost|127\.0\.0\.1/i.test(DATABASE_URL);
+  pgPool = new pg.Pool({
+    connectionString: DATABASE_URL,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+    max: Number(process.env.PG_POOL_MAX) || 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+  });
+  pgPool.on('error', (err) => {
+    console.error('[db:postgres] Idle client error:', err.message);
+  });
+} else {
+  sqliteDb = new DatabaseSync(path.join(DATA_DIR, 'neuroquery.db'));
+}
 
-  -- Uploaded documents. Sample documents are not stored here; they are generated at startup.
-  CREATE TABLE IF NOT EXISTS documents (
-    id                  TEXT PRIMARY KEY,
-    user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name                TEXT NOT NULL,
-    size                INTEGER NOT NULL,
-    page_count          INTEGER NOT NULL,
-    summary             TEXT NOT NULL DEFAULT '',
-    suggested_questions TEXT NOT NULL DEFAULT '[]',
-    file_path           TEXT NOT NULL,
-    created_at          INTEGER NOT NULL,
-    last_opened_at      INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, last_opened_at DESC);
+/** Converts SQLite `?` placeholders (outside single-quoted literals) to PostgreSQL `$1, $2, ...`. */
+function sqliteToPg(sql: string): string {
+  let out = '';
+  let idx = 0;
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      out += ch;
+      if (inSingle && sql[i + 1] === "'") {
+        out += "'";
+        i++;
+      } else {
+        inSingle = !inSingle;
+      }
+      continue;
+    }
+    if (ch === '?' && !inSingle) {
+      idx++;
+      out += `$${idx}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
 
-  -- Saved chat threads per (user, document). Each document can have multiple independent chats.
-  CREATE TABLE IF NOT EXISTS chats (
-    id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    document_id TEXT NOT NULL,
-    title       TEXT NOT NULL DEFAULT 'New chat',
-    created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_chats_doc ON chats(user_id, document_id, updated_at DESC);
+/** Typed async query helpers shared by SQLite and PostgreSQL backends. */
+export const q = {
+  async get<T>(sql: string, ...params: any[]): Promise<T | undefined> {
+    if (pgPool) {
+      const res = await pgPool.query(sqliteToPg(sql), params);
+      return res.rows[0] as T | undefined;
+    }
+    return sqliteDb!.prepare(sql).get(...params) as T | undefined;
+  },
+  async all<T>(sql: string, ...params: any[]): Promise<T[]> {
+    if (pgPool) {
+      const res = await pgPool.query(sqliteToPg(sql), params);
+      return res.rows as T[];
+    }
+    return sqliteDb!.prepare(sql).all(...params) as T[];
+  },
+  async run(sql: string, ...params: any[]): Promise<{ changes: number }> {
+    if (pgPool) {
+      const res = await pgPool.query(sqliteToPg(sql), params);
+      return { changes: Number(res.rowCount ?? 0) };
+    }
+    const r = sqliteDb!.prepare(sql).run(...params);
+    return { changes: Number(r.changes ?? 0) };
+  },
+};
 
-  -- Chat messages; document_id is either an uploaded document id or a sample id.
-  CREATE TABLE IF NOT EXISTS messages (
-    id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    document_id TEXT NOT NULL,
-    chat_id     TEXT REFERENCES chats(id) ON DELETE CASCADE,
-    role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-    text        TEXT NOT NULL,
-    meta        TEXT NOT NULL DEFAULT '{}',
-    created_at  INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_messages_doc ON messages(user_id, document_id, created_at);
-  CREATE INDEX IF NOT EXISTS idx_messages_recent ON messages(user_id, role, created_at DESC);
-
-  -- Last time a user opened a sample document (so samples show up in "recent").
-  CREATE TABLE IF NOT EXISTS sample_opens (
-    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    sample_id      TEXT NOT NULL,
-    last_opened_at INTEGER NOT NULL,
-    PRIMARY KEY (user_id, sample_id)
-  );
-`);
-
-// Migrations for databases created before roles existed (ALTER TABLE ADD COLUMN is idempotent-guarded).
-function addColumnIfMissing(table: string, column: string, definition: string) {
+function addSqliteColumnIfMissing(db: DatabaseSync, table: string, column: string, definition: string) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
   if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
-addColumnIfMissing('users', 'role', "TEXT NOT NULL DEFAULT 'user'");
-addColumnIfMissing('users', 'disabled', 'INTEGER NOT NULL DEFAULT 0');
-addColumnIfMissing('users', 'last_active_at', 'INTEGER');
-addColumnIfMissing('documents', 'source_type', "TEXT NOT NULL DEFAULT 'pdf'");
-addColumnIfMissing('messages', 'chat_id', 'TEXT');
-db.exec('CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, created_at)');
+
+let initialized = false;
+
+/** Initializes tables, indexes, lightweight migrations, and housekeeping. Safe to call once at startup. */
+export async function initDb(): Promise<void> {
+  if (initialized) return;
+
+  if (pgPool) {
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id             TEXT PRIMARY KEY,
+        name           TEXT NOT NULL,
+        email          TEXT NOT NULL,
+        password_hash  TEXT NOT NULL,
+        created_at     BIGINT NOT NULL,
+        role           TEXT NOT NULL DEFAULT 'user',
+        disabled       INTEGER NOT NULL DEFAULT 0,
+        last_active_at BIGINT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS documents (
+        id                  TEXT PRIMARY KEY,
+        user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name                TEXT NOT NULL,
+        size                BIGINT NOT NULL,
+        page_count          INTEGER NOT NULL,
+        summary             TEXT NOT NULL DEFAULT '',
+        suggested_questions TEXT NOT NULL DEFAULT '[]',
+        file_path           TEXT NOT NULL,
+        created_at          BIGINT NOT NULL,
+        last_opened_at      BIGINT NOT NULL,
+        source_type         TEXT NOT NULL DEFAULT 'pdf'
+      );
+      CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, last_opened_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chats (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        document_id TEXT NOT NULL,
+        title       TEXT NOT NULL DEFAULT 'New chat',
+        created_at  BIGINT NOT NULL,
+        updated_at  BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chats_doc ON chats(user_id, document_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        document_id TEXT NOT NULL,
+        chat_id     TEXT REFERENCES chats(id) ON DELETE CASCADE,
+        role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+        text        TEXT NOT NULL,
+        meta        TEXT NOT NULL DEFAULT '{}',
+        created_at  BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_doc ON messages(user_id, document_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_recent ON messages(user_id, role, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS sample_opens (
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        sample_id      TEXT NOT NULL,
+        last_opened_at BIGINT NOT NULL,
+        PRIMARY KEY (user_id, sample_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS figures (
+        id          TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        owner_id    TEXT NOT NULL,
+        page        INTEGER NOT NULL,
+        idx         INTEGER NOT NULL,
+        box         TEXT NOT NULL,
+        width       INTEGER NOT NULL,
+        height      INTEGER NOT NULL,
+        full_page   INTEGER NOT NULL DEFAULT 0,
+        file_path   TEXT NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'pending',
+        title       TEXT NOT NULL DEFAULT '',
+        kind        TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        created_at  BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_figures_doc ON figures(document_id, page, idx);
+
+      CREATE TABLE IF NOT EXISTS file_blobs (
+        key          TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        data         BYTEA NOT NULL,
+        size         BIGINT NOT NULL,
+        created_at   BIGINT NOT NULL
+      );
+    `);
+  } else {
+    const db = sqliteDb!;
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS users (
+        id            TEXT PRIMARY KEY,
+        name          TEXT NOT NULL,
+        email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT NOT NULL,
+        created_at    INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS documents (
+        id                  TEXT PRIMARY KEY,
+        user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name                TEXT NOT NULL,
+        size                INTEGER NOT NULL,
+        page_count          INTEGER NOT NULL,
+        summary             TEXT NOT NULL DEFAULT '',
+        suggested_questions TEXT NOT NULL DEFAULT '[]',
+        file_path           TEXT NOT NULL,
+        created_at          INTEGER NOT NULL,
+        last_opened_at      INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, last_opened_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chats (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        document_id TEXT NOT NULL,
+        title       TEXT NOT NULL DEFAULT 'New chat',
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chats_doc ON chats(user_id, document_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        document_id TEXT NOT NULL,
+        chat_id     TEXT REFERENCES chats(id) ON DELETE CASCADE,
+        role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+        text        TEXT NOT NULL,
+        meta        TEXT NOT NULL DEFAULT '{}',
+        created_at  INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_doc ON messages(user_id, document_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_recent ON messages(user_id, role, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS sample_opens (
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        sample_id      TEXT NOT NULL,
+        last_opened_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, sample_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS figures (
+        id          TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        owner_id    TEXT NOT NULL,
+        page        INTEGER NOT NULL,
+        idx         INTEGER NOT NULL,
+        box         TEXT NOT NULL,
+        width       INTEGER NOT NULL,
+        height      INTEGER NOT NULL,
+        full_page   INTEGER NOT NULL DEFAULT 0,
+        file_path   TEXT NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'pending',
+        title       TEXT NOT NULL DEFAULT '',
+        kind        TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        created_at  INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_figures_doc ON figures(document_id, page, idx);
+    `);
+
+    addSqliteColumnIfMissing(db, 'users', 'role', "TEXT NOT NULL DEFAULT 'user'");
+    addSqliteColumnIfMissing(db, 'users', 'disabled', 'INTEGER NOT NULL DEFAULT 0');
+    addSqliteColumnIfMissing(db, 'users', 'last_active_at', 'INTEGER');
+    addSqliteColumnIfMissing(db, 'documents', 'source_type', "TEXT NOT NULL DEFAULT 'pdf'");
+    addSqliteColumnIfMissing(db, 'messages', 'chat_id', 'TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, created_at)');
+  }
+
+  // Backfill legacy messages (created before multi-chat support) into one saved chat per (user, document).
+  const legacyGroups = await q.all<{ user_id: string; document_id: string; first_at: number; last_at: number }>(
+    `SELECT user_id, document_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at
+     FROM messages WHERE chat_id IS NULL GROUP BY user_id, document_id`
+  );
+  for (const g of legacyGroups) {
+    const firstUser = await q.get<{ text: string }>(
+      "SELECT text FROM messages WHERE user_id = ? AND document_id = ? AND chat_id IS NULL AND role = 'user' ORDER BY created_at LIMIT 1",
+      g.user_id,
+      g.document_id
+    );
+    const chatId = newId('chat');
+    const title = firstUser ? titleFromQuestion(firstUser.text) : 'New chat';
+    await q.run(
+      'INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      chatId,
+      g.user_id,
+      g.document_id,
+      title,
+      g.first_at,
+      g.last_at
+    );
+    await q.run(
+      'UPDATE messages SET chat_id = ? WHERE user_id = ? AND document_id = ? AND chat_id IS NULL',
+      chatId,
+      g.user_id,
+      g.document_id
+    );
+  }
+
+  // Housekeeping: drop expired sessions and any orphaned messages from legacy migrations.
+  await q.run('DELETE FROM sessions WHERE expires_at < ?', Date.now());
+  await q.run('DELETE FROM messages WHERE chat_id IS NOT NULL AND chat_id NOT IN (SELECT id FROM chats)');
+
+  initialized = true;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent binary storage (local disk cache + Postgres file_blobs backing)
+// ---------------------------------------------------------------------------
+export function relDataKey(fullPath: string): string {
+  return path.relative(DATA_DIR, fullPath).split(path.sep).join('/');
+}
+
+function escapeLike(prefix: string): string {
+  return prefix.replace(/[%_\\]/g, (c) => `\\${c}`);
+}
+
+/** Saves binary data to local disk AND (on Postgres) persists it in file_blobs so it survives restarts. */
+export async function saveBlob(relKey: string, fullPath: string, data: Buffer, contentType: string): Promise<void> {
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, data);
+  if (pgPool) {
+    await q.run(
+      `INSERT INTO file_blobs (key, content_type, data, size, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET content_type = excluded.content_type, data = excluded.data, size = excluded.size`,
+      relKey,
+      contentType,
+      data,
+      data.length,
+      Date.now()
+    );
+  }
+}
+
+/** Reads a file from local disk, or restores it from Postgres file_blobs into local cache if missing. */
+export async function readBlob(relKey: string, fullPath: string): Promise<Buffer | null> {
+  if (fs.existsSync(fullPath)) {
+    return fs.readFileSync(fullPath);
+  }
+  if (pgPool) {
+    const row = await q.get<{ data: Buffer }>('SELECT data FROM file_blobs WHERE key = ?', relKey);
+    if (row?.data) {
+      const buf = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, buf);
+      return buf;
+    }
+  }
+  return null;
+}
+
+/** Ensures a file exists on local disk (restoring from Postgres if needed) and returns its path or null. */
+export async function ensureBlobPath(relKey: string, fullPath: string): Promise<string | null> {
+  if (fs.existsSync(fullPath)) return fullPath;
+  const buf = await readBlob(relKey, fullPath);
+  return buf ? fullPath : null;
+}
+
+export async function deleteBlob(relKey: string, fullPath: string): Promise<void> {
+  fs.rmSync(fullPath, { force: true });
+  if (pgPool) {
+    await q.run('DELETE FROM file_blobs WHERE key = ?', relKey);
+  }
+}
+
+export async function deleteBlobPrefix(prefix: string, dirPath: string): Promise<void> {
+  fs.rmSync(dirPath, { recursive: true, force: true });
+  if (pgPool) {
+    const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
+    await q.run("DELETE FROM file_blobs WHERE key LIKE ? ESCAPE '\\'", `${escapeLike(normalized)}%`);
+  }
+}
 
 export function titleFromQuestion(text: string): string {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) return 'New chat';
   return cleaned.length > 60 ? `${cleaned.slice(0, 59).trimEnd()}…` : cleaned;
 }
-
-// Backfill legacy messages (created before multi-chat support) into one saved chat per (user, document).
-const legacyGroups = db
-  .prepare(
-    `SELECT user_id, document_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at
-     FROM messages WHERE chat_id IS NULL GROUP BY user_id, document_id`
-  )
-  .all() as { user_id: string; document_id: string; first_at: number; last_at: number }[];
-for (const g of legacyGroups) {
-  const firstUser = db
-    .prepare("SELECT text FROM messages WHERE user_id = ? AND document_id = ? AND chat_id IS NULL AND role = 'user' ORDER BY created_at LIMIT 1")
-    .get(g.user_id, g.document_id) as { text: string } | undefined;
-  const chatId = newId('chat');
-  const title = firstUser ? titleFromQuestion(firstUser.text) : 'New chat';
-  db.prepare('INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-    chatId,
-    g.user_id,
-    g.document_id,
-    title,
-    g.first_at,
-    g.last_at
-  );
-  db.prepare('UPDATE messages SET chat_id = ? WHERE user_id = ? AND document_id = ? AND chat_id IS NULL').run(
-    chatId,
-    g.user_id,
-    g.document_id
-  );
-}
-
-// Housekeeping: drop expired sessions and any orphaned messages from legacy migrations.
-db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
-db.prepare('DELETE FROM messages WHERE chat_id IS NOT NULL AND chat_id NOT IN (SELECT id FROM chats)').run();
 
 export function newId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
@@ -163,7 +437,6 @@ export interface DocumentRow {
   file_path: string;
   created_at: number;
   last_opened_at: number;
-  /** Original upload format: the stored file is always a PDF (Word and images are converted on upload). */
   source_type: 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'image';
 }
 
@@ -228,16 +501,3 @@ function safeJson<T>(text: string, fallback: T): T {
     return fallback;
   }
 }
-
-/** Typed helpers over node:sqlite statements. */
-export const q = {
-  get<T>(sql: string, ...params: any[]): T | undefined {
-    return db.prepare(sql).get(...params) as T | undefined;
-  },
-  all<T>(sql: string, ...params: any[]): T[] {
-    return db.prepare(sql).all(...params) as T[];
-  },
-  run(sql: string, ...params: any[]) {
-    return db.prepare(sql).run(...params);
-  },
-};

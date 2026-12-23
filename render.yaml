@@ -11,6 +11,10 @@ services:
         value: "22"
       - key: GEMINI_API_KEY
         sync: false
+      # Recommended on Render Free: paste your Supabase PostgreSQL Session Pooler URI so
+      # accounts, logins, chats, and uploaded PDFs persist permanently across sleeps/redeploys.
+      - key: DATABASE_URL
+        sync: false
       # To keep accounts and uploaded PDFs across restarts (requires a paid Starter plan + Disk):
       # 1. Change plan above to `starter`
       # 2. Uncomment the disk block and DATA_DIR below:

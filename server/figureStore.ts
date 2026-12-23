@@ -2,12 +2,12 @@
  * Stores figures (diagrams, charts, photos, scanned pages) extracted from documents, and fills in
  * their AI descriptions in the background so they become searchable and explainable.
  *
- * Files: DATA_DIR/figures/<documentId>/<figureId>.png
- * Samples use the same table with owner '__sample__'.
+ * Files: DATA_DIR/figures/<documentId>/<figureId>.png (backed by Postgres file_blobs when DATABASE_URL is set).
+ * Samples use the same table with owner '__sample__' (sample images are regenerated locally on startup).
  */
 import fs from 'fs';
 import path from 'path';
-import { DATA_DIR, db, newId, q } from './db.ts';
+import { DATA_DIR, deleteBlobPrefix, newId, q, readBlob, saveBlob } from './db.ts';
 import { extractFigures } from './figures.ts';
 import { describeFigure } from './insight.ts';
 import { hasApiKey } from './ai.ts';
@@ -16,27 +16,6 @@ const FIGURE_DIR = path.join(DATA_DIR, 'figures');
 fs.mkdirSync(FIGURE_DIR, { recursive: true });
 export const SAMPLE_OWNER = '__sample__';
 const MAX_FIGURES_PER_DOC = Number(process.env.MAX_FIGURES_PER_DOC) || 20;
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS figures (
-    id          TEXT PRIMARY KEY,
-    document_id TEXT NOT NULL,
-    owner_id    TEXT NOT NULL,
-    page        INTEGER NOT NULL,
-    idx         INTEGER NOT NULL,
-    box         TEXT NOT NULL,
-    width       INTEGER NOT NULL,
-    height      INTEGER NOT NULL,
-    full_page   INTEGER NOT NULL DEFAULT 0,
-    file_path   TEXT NOT NULL,
-    status      TEXT NOT NULL DEFAULT 'pending',  -- pending | ready | failed
-    title       TEXT NOT NULL DEFAULT '',
-    kind        TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT '',
-    created_at  INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_figures_doc ON figures(document_id, page, idx);
-`);
 
 export interface FigureRow {
   id: string;
@@ -63,7 +42,15 @@ export interface FigureBox {
   h: number;
 }
 
-export function figuresFor(documentId: string): FigureRow[] {
+export function figureBlobKey(documentId: string, figureId: string): string {
+  return `figures/${documentId}/${figureId}.png`;
+}
+
+export function figureDiskPath(documentId: string, figureId: string): string {
+  return path.join(FIGURE_DIR, documentId, `${figureId}.png`);
+}
+
+export async function figuresFor(documentId: string): Promise<FigureRow[]> {
   return q.all<FigureRow>('SELECT * FROM figures WHERE document_id = ? ORDER BY page, idx', documentId);
 }
 
@@ -83,6 +70,16 @@ export function publicFigure(f: FigureRow) {
   };
 }
 
+export async function readFigureBytes(f: FigureRow): Promise<Buffer | null> {
+  const localPath = figureDiskPath(f.document_id, f.id);
+  if (f.owner_id === SAMPLE_OWNER) {
+    return fs.existsSync(localPath) ? fs.readFileSync(localPath) : fs.existsSync(f.file_path) ? fs.readFileSync(f.file_path) : null;
+  }
+  const buf = await readBlob(figureBlobKey(f.document_id, f.id), localPath);
+  if (buf) return buf;
+  return fs.existsSync(f.file_path) ? fs.readFileSync(f.file_path) : null;
+}
+
 /** Extracts and saves a document's figures (no AI yet). Returns how many were found. */
 export async function captureFigures(documentId: string, ownerId: string, base64: string): Promise<number> {
   const figures = await extractFigures(base64, MAX_FIGURES_PER_DOC);
@@ -92,8 +89,12 @@ export async function captureFigures(documentId: string, ownerId: string, base64
   for (const f of figures) {
     const id = newId('fig');
     const filePath = path.join(dir, `${id}.png`);
-    fs.writeFileSync(filePath, f.png);
-    q.run(
+    if (ownerId === SAMPLE_OWNER) {
+      fs.writeFileSync(filePath, f.png);
+    } else {
+      await saveBlob(figureBlobKey(documentId, id), filePath, f.png, 'image/png');
+    }
+    await q.run(
       `INSERT INTO figures (id, document_id, owner_id, page, idx, box, width, height, full_page, file_path, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, documentId, ownerId, f.page, f.index, JSON.stringify(f.box), f.width, f.height, f.fullPage ? 1 : 0, filePath, Date.now()
@@ -102,9 +103,9 @@ export async function captureFigures(documentId: string, ownerId: string, base64
   return figures.length;
 }
 
-export function deleteFigures(documentId: string) {
-  q.run('DELETE FROM figures WHERE document_id = ?', documentId);
-  fs.rmSync(path.join(FIGURE_DIR, documentId), { recursive: true, force: true });
+export async function deleteFigures(documentId: string): Promise<void> {
+  await q.run('DELETE FROM figures WHERE document_id = ?', documentId);
+  await deleteBlobPrefix(`figures/${documentId}/`, path.join(FIGURE_DIR, documentId));
 }
 
 // ---------------------------------------------------------------------------
@@ -127,12 +128,13 @@ async function drain() {
   try {
     while (queue.length) {
       const job = queue.shift()!;
-      const pending = q.all<FigureRow>("SELECT * FROM figures WHERE document_id = ? AND status = 'pending' ORDER BY page, idx", job.documentId);
+      const pending = await q.all<FigureRow>("SELECT * FROM figures WHERE document_id = ? AND status = 'pending' ORDER BY page, idx", job.documentId);
       for (const f of pending) {
-        if (!fs.existsSync(f.file_path)) continue; // document was deleted meanwhile
+        const png = await readFigureBytes(f);
+        if (!png) continue; // document was deleted meanwhile
         try {
-          const d = await describeFigure(fs.readFileSync(f.file_path), job.pageTexts[f.page - 1] ?? '', !!f.full_page);
-          q.run("UPDATE figures SET status = 'ready', title = ?, kind = ?, description = ? WHERE id = ?", d.title, d.kind, d.description, f.id);
+          const d = await describeFigure(png, job.pageTexts[f.page - 1] ?? '', !!f.full_page);
+          await q.run("UPDATE figures SET status = 'ready', title = ?, kind = ?, description = ? WHERE id = ?", d.title, d.kind, d.description, f.id);
           job.retries = 0; // progress made: reset retry counter
         } catch (err: any) {
           console.warn(`Figure ${f.id} description failed:`, err?.message);
@@ -147,7 +149,7 @@ async function drain() {
             }
             break;
           }
-          q.run("UPDATE figures SET status = 'failed' WHERE id = ?", f.id);
+          await q.run("UPDATE figures SET status = 'failed' WHERE id = ?", f.id);
         }
       }
     }

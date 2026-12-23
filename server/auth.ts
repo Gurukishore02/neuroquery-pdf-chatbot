@@ -46,25 +46,25 @@ function cookieAttrs(req: express.Request, maxAgeSec: number): string {
   return `Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${maxAgeSec}${secure}`;
 }
 
-export function startSession(req: express.Request, res: express.Response, userId: string) {
+export async function startSession(req: express.Request, res: express.Response, userId: string): Promise<void> {
   const token = crypto.randomBytes(32).toString('base64url');
-  q.run('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)', sha256(token), userId, Date.now() + SESSION_MS);
+  await q.run('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)', sha256(token), userId, Date.now() + SESSION_MS);
   res.setHeader('Set-Cookie', `${COOKIE}=${token}; ${cookieAttrs(req, SESSION_MS / 1000)}`);
 }
 
-export function endSession(req: express.Request, res: express.Response) {
+export async function endSession(req: express.Request, res: express.Response): Promise<void> {
   const token = readCookie(req, COOKIE);
-  if (token) q.run('DELETE FROM sessions WHERE token_hash = ?', sha256(token));
+  if (token) await q.run('DELETE FROM sessions WHERE token_hash = ?', sha256(token));
   res.setHeader('Set-Cookie', `${COOKIE}=; ${cookieAttrs(req, 0)}`);
 }
 
 /** Ends every session of a user except the current one (used after a password change). */
-export function endOtherSessions(req: express.Request, userId: string) {
+export async function endOtherSessions(req: express.Request, userId: string): Promise<void> {
   const token = readCookie(req, COOKIE);
-  q.run('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', userId, token ? sha256(token) : '');
+  await q.run('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?', userId, token ? sha256(token) : '');
 }
 
-export function currentUser(req: express.Request): UserRow | undefined {
+export async function currentUser(req: express.Request): Promise<UserRow | undefined> {
   const token = readCookie(req, COOKIE);
   if (!token) return undefined;
   return q.get<UserRow>(
@@ -76,10 +76,10 @@ export function currentUser(req: express.Request): UserRow | undefined {
 }
 
 /** Records activity at most once every 5 minutes per user (for the admin "last active" column). */
-function touchActivity(user: UserRow) {
+async function touchActivity(user: UserRow): Promise<void> {
   const now = Date.now();
   if (!user.last_active_at || now - user.last_active_at > 5 * 60_000) {
-    q.run('UPDATE users SET last_active_at = ? WHERE id = ?', now, user.id);
+    await q.run('UPDATE users SET last_active_at = ? WHERE id = ?', now, user.id);
     user.last_active_at = now;
   }
 }
@@ -94,15 +94,19 @@ declare global {
 }
 
 /** Rejects the request with 401 unless a valid session cookie is present. */
-export const requireAuth: express.RequestHandler = (req, res, next) => {
-  const user = currentUser(req);
-  if (!user) {
-    res.status(401).json({ error: 'Please sign in to continue.', code: 'UNAUTHENTICATED' });
-    return;
+export const requireAuth: express.RequestHandler = async (req, res, next) => {
+  try {
+    const user = await currentUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in to continue.', code: 'UNAUTHENTICATED' });
+      return;
+    }
+    await touchActivity(user);
+    req.user = user;
+    next();
+  } catch (err) {
+    next(err);
   }
-  touchActivity(user);
-  req.user = user;
-  next();
 };
 
 /** Use after requireAuth: rejects non-admins with 403. */

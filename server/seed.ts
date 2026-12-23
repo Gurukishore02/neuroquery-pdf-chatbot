@@ -11,7 +11,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { DATA_DIR, UPLOAD_DIR, newId, q, titleFromQuestion } from './db.ts';
+import { DATA_DIR, IS_POSTGRES, UPLOAD_DIR, newId, q, saveBlob, titleFromQuestion } from './db.ts';
 import type { UserRow } from './db.ts';
 import { hashPassword } from './auth.ts';
 import { SAMPLE_DOCUMENTS } from './samplePdfs.ts';
@@ -117,81 +117,82 @@ const UPLOAD_SUMMARY =
   'QuantumLeap mandates AES-256 encryption with customer-managed keys and TLS 1.3, and requires hardware security keys while prohibiting SMS-based 2FA. Breaches must be reported to regulators within 72 hours and to customers within 5 business days.';
 
 function randomPassword(): string {
-  // e.g. "Demo-7fK2-q9Xw": easy to read aloud, still strong enough for a demo.
   const chunk = () => crypto.randomBytes(3).toString('base64url').slice(0, 4);
   return `Demo-${chunk()}-${chunk()}`;
 }
 
-function upsertUser(opts: { email: string; name: string; role: 'user' | 'admin'; password?: string; createdAt: number; disabled?: boolean }): {
+async function upsertUser(opts: { email: string; name: string; role: 'user' | 'admin'; password?: string; createdAt: number; disabled?: boolean }): Promise<{
   user: UserRow;
   created: boolean;
   password?: string;
-} {
-  const existing = q.get<UserRow>('SELECT * FROM users WHERE email = ?', opts.email);
+}> {
+  const existing = await q.get<UserRow>('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', opts.email);
   if (existing) {
-    if (existing.role !== opts.role) q.run('UPDATE users SET role = ? WHERE id = ?', opts.role, existing.id);
-    if (opts.password) q.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(opts.password), existing.id);
+    if (existing.role !== opts.role) await q.run('UPDATE users SET role = ? WHERE id = ?', opts.role, existing.id);
+    if (opts.password) await q.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(opts.password), existing.id);
     return { user: { ...existing, role: opts.role }, created: false, password: opts.password };
   }
   const password = opts.password || randomPassword();
   const user: UserRow = {
     id: newId('usr'),
     name: opts.name,
-    email: opts.email,
+    email: opts.email.toLowerCase(),
     password_hash: hashPassword(password),
     created_at: opts.createdAt,
     role: opts.role,
     disabled: opts.disabled ? 1 : 0,
     last_active_at: opts.createdAt,
   };
-  q.run(
+  await q.run(
     'INSERT INTO users (id, name, email, password_hash, created_at, role, disabled, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     user.id, user.name, user.email, user.password_hash, user.created_at, user.role, user.disabled, user.last_active_at
   );
   return { user, created: true, password };
 }
 
-function addConversation(userId: string, documentId: string, items: QA[], startAt: number, gapMs: number) {
+async function addConversation(userId: string, documentId: string, items: QA[], startAt: number, gapMs: number): Promise<number> {
   let t = startAt;
   const chatId = newId('chat');
   const title = items[0] ? titleFromQuestion(items[0].question) : 'New chat';
-  q.run(
+  await q.run(
     'INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
     chatId, userId, documentId, title, startAt, startAt
   );
   for (const qa of items) {
-    q.run(
+    await q.run(
       'INSERT INTO messages (id, user_id, document_id, chat_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       newId('msg'), userId, documentId, chatId, 'user', qa.question, '{}', t
     );
     const meta = { pageNumbers: [qa.page], relevantExcerpt: qa.excerpt, isFoundInDocument: true, topic: qa.topic, suggestedFollowUps: qa.followUps };
-    q.run(
+    await q.run(
       'INSERT INTO messages (id, user_id, document_id, chat_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       newId('msg'), userId, documentId, chatId, 'assistant', qa.answer, JSON.stringify(meta), t + 4000
     );
     t += gapMs;
   }
-  q.run('UPDATE chats SET updated_at = ? WHERE id = ?', t, chatId);
+  await q.run('UPDATE chats SET updated_at = ? WHERE id = ?', t, chatId);
   return t;
 }
 
-function openSample(userId: string, sampleId: string, at: number) {
-  q.run(
+async function openSample(userId: string, sampleId: string, at: number): Promise<void> {
+  const maxExpr = IS_POSTGRES
+    ? 'GREATEST(sample_opens.last_opened_at, excluded.last_opened_at)'
+    : 'MAX(last_opened_at, excluded.last_opened_at)';
+  await q.run(
     `INSERT INTO sample_opens (user_id, sample_id, last_opened_at) VALUES (?, ?, ?)
-     ON CONFLICT(user_id, sample_id) DO UPDATE SET last_opened_at = MAX(last_opened_at, excluded.last_opened_at)`,
+     ON CONFLICT(user_id, sample_id) DO UPDATE SET last_opened_at = ${maxExpr}`,
     userId, sampleId, at
   );
 }
 
-function addUpload(userId: string, sampleId: string, name: string, summary: string, questions: string[], at: number): string {
+async function addUpload(userId: string, sampleId: string, name: string, summary: string, questions: string[], at: number): Promise<string> {
   const sample = SAMPLE_DOCUMENTS.find((s) => s.id === sampleId)!;
   const id = newId('doc');
   const dir = path.join(UPLOAD_DIR, userId);
-  fs.mkdirSync(dir, { recursive: true });
   const filePath = path.join(dir, `${id}.pdf`);
   const bytes = Buffer.from(sample.base64, 'base64');
-  fs.writeFileSync(filePath, bytes);
-  q.run(
+  await saveBlob(`uploads/${userId}/${id}.pdf`, filePath, bytes, 'application/pdf');
+  await q.run(
     `INSERT INTO documents (id, user_id, name, size, page_count, summary, suggested_questions, file_path, created_at, last_opened_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id, userId, name, bytes.length, sample.pageCount, summary, JSON.stringify(questions), filePath, at, at
@@ -205,18 +206,18 @@ export interface SeedResult {
   credentialsFile?: string;
 }
 
-export function seedDemo(): SeedResult {
+export async function seedDemo(): Promise<SeedResult> {
   const now = Date.now();
   const sec = SAMPLE_DOCUMENTS.find((s) => s.id === 'sample-security-policy')!;
 
-  const admin = upsertUser({
+  const admin = await upsertUser({
     email: DEMO_ADMIN_EMAIL,
     name: 'Ava Admin',
     role: 'admin',
     password: process.env.DEMO_ADMIN_PASSWORD,
     createdAt: now - 21 * DAY,
   });
-  const demo = upsertUser({
+  const demo = await upsertUser({
     email: DEMO_USER_EMAIL,
     name: 'Alex Morgan',
     role: 'user',
@@ -224,27 +225,25 @@ export function seedDemo(): SeedResult {
     createdAt: now - 12 * DAY,
   });
 
-  // Fill the main demo user's workspace only when the account is new (never duplicate data).
   if (demo.created) {
     const uid = demo.user.id;
     let t = now - 9 * DAY;
-    openSample(uid, 'sample-energy-2026', t);
-    t = addConversation(uid, 'sample-energy-2026', CONVERSATIONS['sample-energy-2026'], t, 6 * 60_000);
-    openSample(uid, 'sample-energy-2026', t);
+    await openSample(uid, 'sample-energy-2026', t);
+    t = await addConversation(uid, 'sample-energy-2026', CONVERSATIONS['sample-energy-2026'], t, 6 * 60_000);
+    await openSample(uid, 'sample-energy-2026', t);
 
     t = now - 5 * DAY;
-    openSample(uid, 'sample-drone-manual', t);
-    t = addConversation(uid, 'sample-drone-manual', CONVERSATIONS['sample-drone-manual'], t, 9 * 60_000);
-    openSample(uid, 'sample-drone-manual', t);
+    await openSample(uid, 'sample-drone-manual', t);
+    t = await addConversation(uid, 'sample-drone-manual', CONVERSATIONS['sample-drone-manual'], t, 9 * 60_000);
+    await openSample(uid, 'sample-drone-manual', t);
 
     t = now - 26 * HOUR;
-    const docId = addUpload(uid, 'sample-security-policy', 'Client Security Policy.pdf', UPLOAD_SUMMARY, sec.suggestedQuestions, t);
-    t = addConversation(uid, docId, CONVERSATIONS['sample-security-policy'], t + 3 * 60_000, 7 * 60_000);
-    q.run('UPDATE documents SET last_opened_at = ? WHERE id = ?', t, docId);
-    q.run('UPDATE users SET last_active_at = ? WHERE id = ?', t, uid);
+    const docId = await addUpload(uid, 'sample-security-policy', 'Client Security Policy.pdf', UPLOAD_SUMMARY, sec.suggestedQuestions, t);
+    t = await addConversation(uid, docId, CONVERSATIONS['sample-security-policy'], t + 3 * 60_000, 7 * 60_000);
+    await q.run('UPDATE documents SET last_opened_at = ? WHERE id = ?', t, docId);
+    await q.run('UPDATE users SET last_active_at = ? WHERE id = ?', t, uid);
   }
 
-  // A few other people so the admin overview, charts and user list look like a real platform.
   const extras: { email: string; name: string; daysAgo: number; disabled?: boolean; activity: [string, number, number][] }[] = [
     { email: 'priya.shah@example.com', name: 'Priya Shah', daysAgo: 13, activity: [['sample-energy-2026', 11, 2], ['sample-security-policy', 3, 1]] },
     { email: 'marco.rossi@example.com', name: 'Marco Rossi', daysAgo: 8, activity: [['sample-drone-manual', 7, 3], ['sample-drone-manual', 2, 1]] },
@@ -252,25 +251,23 @@ export function seedDemo(): SeedResult {
     { email: 'old.account@example.com', name: 'Jordan Blake', daysAgo: 18, disabled: true, activity: [['sample-energy-2026', 16, 1]] },
   ];
   for (const e of extras) {
-    const r = upsertUser({ email: e.email, name: e.name, role: 'user', createdAt: now - e.daysAgo * DAY, disabled: e.disabled });
+    const r = await upsertUser({ email: e.email, name: e.name, role: 'user', createdAt: now - e.daysAgo * DAY, disabled: e.disabled });
     if (!r.created) continue;
     let last = r.user.created_at;
     for (const [sampleId, daysAgo, count] of e.activity) {
       const start = now - daysAgo * DAY + 3 * HOUR;
-      openSample(r.user.id, sampleId, start);
-      last = Math.max(last, addConversation(r.user.id, sampleId, CONVERSATIONS[sampleId].slice(0, count), start, 5 * 60_000));
+      await openSample(r.user.id, sampleId, start);
+      last = Math.max(last, await addConversation(r.user.id, sampleId, CONVERSATIONS[sampleId].slice(0, count), start, 5 * 60_000));
     }
-    q.run('UPDATE users SET last_active_at = ? WHERE id = ?', last, r.user.id);
+    await q.run('UPDATE users SET last_active_at = ? WHERE id = ?', last, r.user.id);
   }
-  // Give the admin some recent activity too.
-  q.run('UPDATE users SET last_active_at = ? WHERE id = ? AND (last_active_at IS NULL OR last_active_at < ?)', now - 2 * HOUR, admin.user.id, now - 2 * HOUR);
+  await q.run('UPDATE users SET last_active_at = ? WHERE id = ? AND (last_active_at IS NULL OR last_active_at < ?)', now - 2 * HOUR, admin.user.id, now - 2 * HOUR);
 
   const result: SeedResult = {
     admin: { email: DEMO_ADMIN_EMAIL, password: admin.password, created: admin.created },
     user: { email: DEMO_USER_EMAIL, password: demo.password, created: demo.created },
   };
 
-  // Record passwords that were generated or set in this run.
   if (admin.password || demo.password) {
     const file = path.join(DATA_DIR, 'demo-credentials.txt');
     const previous = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
