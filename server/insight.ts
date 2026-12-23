@@ -16,6 +16,8 @@ const chain = (env: string | undefined, fallback: string) => (env || fallback).s
 export const VISION_MODELS = chain(process.env.GROQ_VISION_MODEL, 'qwen/qwen3.8-27b');
 export const SEARCH_MODELS = chain(process.env.GROQ_SEARCH_MODEL, 'openai/gpt-oss-120b,openai/gpt-oss-20b');
 export const ANSWER_MODELS = chain(process.env.GROQ_ANSWER_MODEL, 'openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b');
+export const WHISPER_MODELS = chain(process.env.GROQ_WHISPER_MODEL, 'whisper-large-v3-turbo,whisper-large-v3');
+const GROQ_TRANSCRIBE_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 
 /** Model-specific request options (reasoning settings differ per family). */
 function modelOptions(model: string): Record<string, unknown> {
@@ -321,6 +323,8 @@ export async function composeAnswer(input: {
   history: { role: 'user' | 'assistant'; content: string }[];
   figures: { id: string; page: number; title: string; explanation: string }[];
   web: WebResult | null;
+  /** Optional language instruction, e.g. "Telugu (te-IN)" or "auto". */
+  language?: string;
 }): Promise<RichAnswer> {
   const parts = [`Document: "${input.documentName}" (${input.pageCount} pages)\n\n${input.context}`];
   if (input.figures.length) {
@@ -329,6 +333,10 @@ export async function composeAnswer(input: {
   if (input.web?.summary) {
     parts.push(`Web findings:\n${input.web.summary}\nSources (numbered): ${input.web.sources.map((s, i) => `[${i + 1}] ${s.url}`).join(', ')}`);
   }
+  const langInstruction =
+    input.language && input.language !== 'auto'
+      ? `Language rule: Write "answer", "example", "topic", "comparison", "suggestedFollowUps", and "analysis" descriptions in ${input.language}. Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`
+      : 'Language rule: Reply in the same language the user asked their question in. Keep "relevantExcerpt" copied VERBATIM in the document\'s original language (do not translate the quote).';
 
   const data = await groqChain(ANSWER_MODELS, {
     temperature: 0.2,
@@ -336,7 +344,7 @@ export async function composeAnswer(input: {
     response_format: { type: 'json_object' },
     messages: [
       { role: 'system', content: ANSWER_PROMPT },
-      { role: 'system', content: parts.join('\n\n') },
+      { role: 'system', content: `${langInstruction}\n\n${parts.join('\n\n')}` },
       ...input.history,
       { role: 'user', content: input.question },
     ] satisfies Msg[],
@@ -407,4 +415,76 @@ function parseAnalysis(a: any, sourceCount: number): RawAnalysis | undefined {
 /** Heuristic: does the question ask about visuals? */
 export function asksAboutVisuals(question: string): boolean {
   return /\b(diagram|figure|fig\.?|chart|graph|image|picture|photo|illustration|flow ?chart|visual|plot|map|table|drawing|schematic|show)\b/i.test(question);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Multilingual Speech-to-Text (Groq Whisper)
+// ---------------------------------------------------------------------------
+const AUDIO_EXT: Record<string, string> = {
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'mp4',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/flac': 'flac',
+};
+
+export async function transcribeAudio(input: {
+  audio: Buffer;
+  mimeType: string;
+  /** Optional ISO 639-1 code (e.g. "en", "te", "hi"). Omit / "auto" for auto-detection. */
+  language?: string;
+}): Promise<{ text: string; language?: string }> {
+  if (!hasApiKey()) {
+    throw new HttpError(503, 'GROQ_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
+  }
+  const baseMime = input.mimeType.split(';')[0].trim().toLowerCase();
+  const ext = AUDIO_EXT[baseMime] ?? 'webm';
+  const lang = input.language && /^[a-z]{2}$/i.test(input.language) ? input.language.toLowerCase() : undefined;
+
+  let lastErr: any;
+  for (const model of WHISPER_MODELS) {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(input.audio)], { type: baseMime || 'audio/webm' }), `speech.${ext}`);
+    form.append('model', model);
+    form.append('response_format', 'verbose_json');
+    if (lang) form.append('language', lang);
+
+    let res: Response;
+    try {
+      res = await fetch(GROQ_TRANSCRIBE_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+        body: form,
+        signal: AbortSignal.timeout(45_000),
+      });
+    } catch {
+      lastErr = new HttpError(502, 'Could not reach the Groq transcription service.', 'NETWORK');
+      continue;
+    }
+
+    const data: any = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return {
+        text: String(data?.text || '').trim(),
+        language: typeof data?.language === 'string' ? data.language : undefined,
+      };
+    }
+
+    const msg = data?.error?.message || `Transcription failed (${res.status}).`;
+    if (res.status === 401 || res.status === 403) {
+      throw new HttpError(502, 'Groq rejected the API key. Check GROQ_API_KEY.', 'BAD_API_KEY');
+    }
+    lastErr = new HttpError(
+      res.status === 429 ? 429 : 502,
+      res.status === 429 ? 'Groq voice rate limit reached. Please wait a moment and try again.' : msg,
+      res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
+    );
+    if (res.status !== 429 && res.status < 500) break;
+  }
+  throw lastErr ?? new HttpError(502, 'Transcription failed.', 'AI_ERROR');
 }

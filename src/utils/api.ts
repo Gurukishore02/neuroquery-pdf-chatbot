@@ -8,7 +8,8 @@ import type {
   SampleDocumentItem,
   User,
 } from '../types.ts';
-import { getWebSearch } from './prefs.ts';
+import { getVoiceLang, getWebSearch } from './prefs.ts';
+import { findVoiceLanguage } from './languages.ts';
 
 /** Optional backend origin for split-origin deploys (e.g. Vercel frontend + Render API). Empty = same origin. */
 export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
@@ -101,10 +102,20 @@ export const api = {
     request<{ chat: ChatSummary }>(`/api/chats/${encodeURIComponent(chatId)}`, send('PATCH', { title })),
   deleteChat: (chatId: string) => request<{ ok: true }>(`/api/chats/${encodeURIComponent(chatId)}`, send('DELETE')),
 
+  // Voice: Multilingual Speech-to-Text (Groq Whisper)
+  transcribeAudio: (audioBase64: string, mimeType: string, language?: string) =>
+    request<{ text: string; language?: string }>('/api/audio/transcribe', send('POST', { audioBase64, mimeType, language })),
+
   // Chat
-  ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal) =>
-    request<{ chat: ChatSummary; userMessage: ChatMessage; assistantMessage: ChatMessage }>(
+  ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal) => {
+    const lang = findVoiceLanguage(getVoiceLang());
+    return request<{ chat: ChatSummary; userMessage: ChatMessage; assistantMessage: ChatMessage }>(
       '/api/chat',
-      send('POST', { documentId, question, chatId: chatId || undefined, webSearch: getWebSearch() }, signal)
-    ),
+      send(
+        'POST',
+        { documentId, question, chatId: chatId || undefined, webSearch: getWebSearch(), language: lang.promptName || 'auto' },
+        signal
+      )
+    );
+  },
 };

@@ -1,0 +1,44 @@
+/** Supported languages for multilingual STT, TTS, Voice Mode, and answer language. */
+export interface VoiceLanguage {
+  /** BCP-47 locale tag used by browser SpeechRecognition & speechSynthesis (or "auto"). */
+  code: string;
+  label: string;
+  nativeLabel: string;
+  /** Instruction passed to the LLM when explicitly selected (empty for auto). */
+  promptName: string;
+  /** Script matcher for automatic TTS voice selection when mode is "auto". */
+  script?: RegExp;
+}
+
+export const VOICE_LANGUAGES: VoiceLanguage[] = [
+  { code: 'auto', label: 'Auto-detect', nativeLabel: 'Auto', promptName: '' },
+  { code: 'en-IN', label: 'English (India)', nativeLabel: 'English (IN)', promptName: 'English' },
+  { code: 'en-US', label: 'English (US)', nativeLabel: 'English (US)', promptName: 'English' },
+  { code: 'te-IN', label: 'Telugu', nativeLabel: 'తెలుగు', promptName: 'Telugu (తెలుగు)', script: /[\u0C00-\u0C7F]/ },
+  { code: 'hi-IN', label: 'Hindi', nativeLabel: 'हिन्दी', promptName: 'Hindi (हिन्दी)', script: /[\u0900-\u097F]/ },
+  { code: 'ta-IN', label: 'Tamil', nativeLabel: 'தமிழ்', promptName: 'Tamil (தமிழ்)', script: /[\u0B80-\u0BFF]/ },
+  { code: 'kn-IN', label: 'Kannada', nativeLabel: 'ಕನ್ನಡ', promptName: 'Kannada (ಕನ್ನಡ)', script: /[\u0C80-\u0CFF]/ },
+  { code: 'ml-IN', label: 'Malayalam', nativeLabel: 'മലയാളം', promptName: 'Malayalam (മലയാളം)', script: /[\u0D00-\u0D7F]/ },
+  { code: 'bn-IN', label: 'Bengali', nativeLabel: 'বাংলা', promptName: 'Bengali (বাংলা)', script: /[\u0980-\u09FF]/ },
+  { code: 'mr-IN', label: 'Marathi', nativeLabel: 'मराठी', promptName: 'Marathi (मराठी)' },
+  { code: 'es-ES', label: 'Spanish', nativeLabel: 'Español', promptName: 'Spanish (Español)' },
+  { code: 'fr-FR', label: 'French', nativeLabel: 'Français', promptName: 'French (Français)' },
+  { code: 'de-DE', label: 'German', nativeLabel: 'Deutsch', promptName: 'German (Deutsch)' },
+  { code: 'pt-BR', label: 'Portuguese', nativeLabel: 'Português', promptName: 'Portuguese (Português)' },
+  { code: 'ar-SA', label: 'Arabic', nativeLabel: 'العربية', promptName: 'Arabic (العربية)', script: /[\u0600-\u06FF]/ },
+  { code: 'ja-JP', label: 'Japanese', nativeLabel: '日本語', promptName: 'Japanese (日本語)', script: /[\u3040-\u30FF]/ },
+  { code: 'zh-CN', label: 'Chinese', nativeLabel: '中文', promptName: 'Chinese (中文)', script: /[\u4E00-\u9FFF]/ },
+];
+
+export function findVoiceLanguage(code: string): VoiceLanguage {
+  return VOICE_LANGUAGES.find((l) => l.code === code) ?? VOICE_LANGUAGES[0];
+}
+
+/** Detects a BCP-47 locale from Unicode script runs inside text (used when voice language is "auto"). */
+export function detectSpeechLang(text: string, preferred: string): string {
+  if (preferred && preferred !== 'auto') return preferred;
+  for (const lang of VOICE_LANGUAGES) {
+    if (lang.script && lang.script.test(text)) return lang.code;
+  }
+  return 'en-US';
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
+  AudioLines,
   Check,
   Copy,
   FileQuestion,
@@ -10,15 +11,22 @@ import {
   ImageIcon,
   Info,
   KeyRound,
+  Languages,
   Lightbulb,
-  Scale,
+  Loader2,
+  Mic,
   RotateCcw,
+  Scale,
   Sparkles,
   Square,
   Upload,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, WebFindings } from '../types.ts';
-import { getWebSearch, setWebSearch } from '../utils/prefs.ts';
+import { getVoiceLang, getWebSearch, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
+import { findVoiceLanguage, VOICE_LANGUAGES } from '../utils/languages.ts';
+import { speakText, startStt, stopSpeaking, type SttController } from '../utils/voice.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { AccuracyPanel } from './AccuracyPanel.tsx';
 import { displayName, safeHttpUrl } from '../utils/formatters.ts';
@@ -53,8 +61,172 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 }) => {
   const [input, setInput] = useState('');
   const [webOn, setWebOn] = useState(getWebSearch);
+  const [voiceLang, setVoiceLangState] = useState(getVoiceLang);
+  const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'speaking'>('idle');
+  const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const sttRef = useRef<SttController | null>(null);
+  const voiceModeRef = useRef(false);
+  const voiceLangRef = useRef(voiceLang);
+  const wasAskingRef = useRef(false);
+  const lastSpokenIdRef = useRef<string | null>(null);
+  const onAskRef = useRef(onAsk);
+  const docRef = useRef(doc);
+
+  useEffect(() => {
+    voiceModeRef.current = voiceMode;
+  }, [voiceMode]);
+  useEffect(() => {
+    voiceLangRef.current = voiceLang;
+  }, [voiceLang]);
+  useEffect(() => {
+    onAskRef.current = onAsk;
+  }, [onAsk]);
+  useEffect(() => {
+    docRef.current = doc;
+  }, [doc]);
+
+  const stopAllVoice = () => {
+    sttRef.current?.cancel();
+    sttRef.current = null;
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    setVoiceState('idle');
+    setVoiceEngine(null);
+  };
+
+  // Stop voice cleanly on unmount.
+  useEffect(() => () => stopAllVoice(), []);
+
+  const changeVoiceLang = (code: string) => {
+    setVoiceLangState(code);
+    setVoiceLang(code);
+    setVoiceNotice(null);
+  };
+
+  const speakMessage = (m: ChatMessage, loopAfter = false) => {
+    if (speakingMsgId === m.id) {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      setVoiceState('idle');
+      return;
+    }
+    sttRef.current?.cancel();
+    sttRef.current = null;
+    setVoiceNotice(null);
+    const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
+    const { lang, matchedVoice } = speakText(fullText, voiceLangRef.current, {
+      onStart: () => {
+        setSpeakingMsgId(m.id);
+        setVoiceState('speaking');
+      },
+      onEnd: () => {
+        setSpeakingMsgId(null);
+        setVoiceState('idle');
+        if (loopAfter && voiceModeRef.current && docRef.current) {
+          setTimeout(() => {
+            if (voiceModeRef.current && docRef.current) void beginListening(true);
+          }, 300);
+        }
+      },
+      onError: (msg) => setVoiceNotice(msg),
+    });
+    if (!matchedVoice) {
+      setVoiceNotice(`No ${findVoiceLanguage(lang).label} voice is installed on this device; using the default voice.`);
+    }
+  };
+
+  const beginListening = async (autoSend = false) => {
+    if (!docRef.current) return;
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    setVoiceNotice(null);
+    let gotResult = false;
+    try {
+      const ctrl = await startStt(voiceLangRef.current, {
+        onInterim: (text) => setInput(text),
+        onTranscribing: () => setVoiceState('transcribing'),
+        onResult: (text) => {
+          gotResult = true;
+          const cleaned = text.trim();
+          if (!cleaned) return;
+          if (autoSend || voiceModeRef.current) {
+            setInput('');
+            onAskRef.current(cleaned);
+          } else {
+            setInput((prev) => (prev ? `${prev.trim()} ${cleaned}` : cleaned));
+            textareaRef.current?.focus();
+          }
+        },
+        onError: (msg) => {
+          setVoiceNotice(msg);
+          if (voiceModeRef.current && !gotResult) {
+            setVoiceMode(false);
+          }
+        },
+        onEnd: () => {
+          sttRef.current = null;
+          setVoiceEngine(null);
+          setVoiceState((s) => (s === 'speaking' ? s : 'idle'));
+        },
+      });
+      sttRef.current = ctrl;
+      setVoiceEngine(ctrl.engine);
+      setVoiceState('listening');
+    } catch (err: any) {
+      setVoiceNotice(err?.message || 'Could not start voice input.');
+      setVoiceState('idle');
+      setVoiceEngine(null);
+      if (voiceModeRef.current) setVoiceMode(false);
+    }
+  };
+
+  const toggleMic = () => {
+    if (voiceState === 'listening') {
+      sttRef.current?.stop();
+      return;
+    }
+    if (voiceState === 'speaking') {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      setVoiceState('idle');
+      return;
+    }
+    if (voiceState === 'idle' && !isAsking) {
+      void beginListening(voiceMode);
+    }
+  };
+
+  const toggleVoiceMode = () => {
+    if (voiceMode) {
+      setVoiceMode(false);
+      stopAllVoice();
+      return;
+    }
+    setVoiceMode(true);
+    voiceModeRef.current = true;
+    if (!isAsking) void beginListening(true);
+  };
+
+  // In Voice Mode (STS), automatically read each new assistant answer aloud and loop back to listening.
+  useEffect(() => {
+    const justFinished = wasAskingRef.current && !isAsking;
+    wasAskingRef.current = isAsking;
+    if (!justFinished || !voiceMode) return;
+    const last = messages[messages.length - 1];
+    if (last && last.role === 'assistant' && !last.isError && last.id !== lastSpokenIdRef.current) {
+      lastSpokenIdRef.current = last.id;
+      speakMessage(last, true);
+    } else if (last?.isError) {
+      setVoiceMode(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAsking, messages, voiceMode]);
 
   // Keep the newest message in view.
   useEffect(() => {
@@ -70,10 +242,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [input]);
 
-  // Reset the draft and focus the composer when the document or active chat changes.
+  // Reset the draft, stop voice, and focus the composer when the document or active chat changes.
   useEffect(() => {
     setInput('');
+    setVoiceMode(false);
+    setVoiceNotice(null);
+    stopAllVoice();
     if (doc && window.matchMedia('(pointer: fine)').matches) textareaRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc?.id, chatKey]);
 
   const submit = (e?: React.FormEvent) => {
@@ -109,6 +285,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     onCite={onCite}
                     onAsk={onAsk}
                     onRetry={onRetry}
+                    onSpeak={(msg) => speakMessage(msg, false)}
+                    isSpeaking={speakingMsgId === m.id}
                     disabled={isAsking}
                   />
                 )
@@ -138,24 +316,108 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             </div>
           )}
 
-          <form
-            onSubmit={submit}
-            className="flex items-end gap-2 rounded-lg border border-zinc-300 bg-white p-1.5 transition-colors focus-within:border-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:focus-within:border-zinc-600"
-          >
+          {(voiceState !== 'idle' || voiceMode) && (
+            <div className="mb-2 flex items-center gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  voiceState === 'listening'
+                    ? 'animate-pulse bg-red-500'
+                    : voiceState === 'speaking'
+                    ? 'animate-pulse bg-emerald-500'
+                    : voiceState === 'transcribing'
+                    ? 'animate-pulse bg-amber-500'
+                    : 'bg-zinc-400'
+                }`}
+              />
+              <span className="flex-1 truncate">
+                {voiceState === 'listening'
+                  ? `Listening (${findVoiceLanguage(voiceLang).nativeLabel})${voiceEngine === 'whisper' ? ' — click mic when done' : '…'}`
+                  : voiceState === 'transcribing'
+                  ? 'Transcribing speech with Whisper…'
+                  : voiceState === 'speaking'
+                  ? 'Speaking answer aloud…'
+                  : 'Voice mode active — waiting for answer…'}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceMode(false);
+                  stopAllVoice();
+                }}
+                className="font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+              >
+                Stop
+              </button>
+            </div>
+          )}
+
+          {voiceNotice && (
+            <div className="mb-2 flex items-start gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+              <Info className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />
+              <span className="flex-1">{voiceNotice}</span>
+              <button type="button" onClick={() => setVoiceNotice(null)} className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Compact controls row: Web search, Language, Voice Mode (STS) */}
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setWebOn((v) => (setWebSearch(!v), !v))}
               aria-pressed={webOn}
               title={webOn ? 'Web search is on: answers compare the document with the internet' : 'Web search is off: answers use only the document'}
-              className={`mb-0.5 inline-flex h-8 flex-shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors ${
                 webOn
                   ? 'border-zinc-300 bg-zinc-100 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100'
                   : 'border-transparent text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800'
               }`}
             >
-              <Globe className="h-4 w-4" />
-              <span className="hidden sm:inline">Web {webOn ? 'on' : 'off'}</span>
+              <Globe className="h-3.5 w-3.5" />
+              Web {webOn ? 'on' : 'off'}
             </button>
+
+            <label
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-600 transition-colors hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700"
+              title="Language for voice input, read-aloud, and answers"
+            >
+              <Languages className="h-3.5 w-3.5 flex-shrink-0 text-zinc-400" />
+              <select
+                value={voiceLang}
+                onChange={(e) => changeVoiceLang(e.target.value)}
+                aria-label="Language"
+                className="max-w-[130px] cursor-pointer bg-transparent text-xs font-medium text-zinc-700 focus:outline-none dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                {VOICE_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.code === 'auto' ? 'Auto-detect' : `${l.label} (${l.nativeLabel})`}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <button
+              type="button"
+              disabled={!doc}
+              onClick={toggleVoiceMode}
+              aria-pressed={voiceMode}
+              title={voiceMode ? 'Stop hands-free speech-to-speech mode' : 'Start hands-free speech-to-speech voice mode'}
+              className={`ml-auto inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors disabled:opacity-40 ${
+                voiceMode
+                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <AudioLines className="h-3.5 w-3.5" />
+              <span>Voice mode</span>
+            </button>
+          </div>
+
+          <form
+            onSubmit={submit}
+            className="flex items-end gap-1.5 rounded-lg border border-zinc-300 bg-white p-1.5 transition-colors focus-within:border-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:focus-within:border-zinc-600"
+          >
             <textarea
               ref={textareaRef}
               value={input}
@@ -169,9 +431,33 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               disabled={!doc}
               rows={1}
               aria-label="Ask a question about the document"
-              placeholder={doc ? "Ask a question about this document…" : 'Open a PDF to start asking questions'}
+              placeholder={doc ? 'Ask or speak a question about this document…' : 'Open a PDF to start asking questions'}
               className="max-h-[180px] min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm leading-6 text-zinc-900 placeholder:text-zinc-400 focus:outline-none disabled:cursor-not-allowed dark:text-zinc-100"
             />
+            <button
+              type="button"
+              onClick={toggleMic}
+              disabled={!doc || isAsking || voiceState === 'transcribing'}
+              aria-label={voiceState === 'listening' ? 'Stop recording' : 'Speak question'}
+              title={
+                voiceState === 'listening'
+                  ? 'Stop recording'
+                  : `Speak (${findVoiceLanguage(voiceLang).label})`
+              }
+              className={`mb-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-40 ${
+                voiceState === 'listening'
+                  ? 'animate-pulse border-red-500 bg-red-500 text-white hover:bg-red-600'
+                  : 'border-transparent text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+              }`}
+            >
+              {voiceState === 'transcribing' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : voiceState === 'listening' ? (
+                <Square className="h-3 w-3 fill-current" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
             {isAsking ? (
               <button
                 type="button"
@@ -339,12 +625,16 @@ function AssistantMessage({
   onCite,
   onAsk,
   onRetry,
+  onSpeak,
+  isSpeaking,
   disabled,
 }: {
   message: ChatMessage;
   onCite: (page: number, excerpt?: string, box?: FigureBox) => void;
   onAsk: (q: string) => void;
   onRetry: (m: ChatMessage) => void;
+  onSpeak: (m: ChatMessage) => void;
+  isSpeaking: boolean;
   disabled: boolean;
 }) {
   const [copied, setCopied] = useState(false);
@@ -432,14 +722,29 @@ function AssistantMessage({
               <FileText className="h-3 w-3" /> Page {pg}
             </button>
           ))}
-          <button
-            onClick={copy}
-            className="ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-zinc-400 opacity-100 transition hover:text-zinc-700 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 dark:hover:text-zinc-200"
-            aria-label="Copy answer"
-          >
-            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? 'Copied' : 'Copy'}
-          </button>
+          <div className="ml-auto flex items-center gap-1">
+            <button
+              onClick={() => onSpeak(m)}
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs transition ${
+                isSpeaking
+                  ? 'bg-zinc-100 font-medium text-zinc-900 opacity-100 dark:bg-zinc-800 dark:text-zinc-100'
+                  : 'text-zinc-400 opacity-100 hover:text-zinc-700 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 dark:hover:text-zinc-200'
+              }`}
+              aria-label={isSpeaking ? 'Stop reading aloud' : 'Listen to answer'}
+              title={isSpeaking ? 'Stop reading' : 'Read answer aloud'}
+            >
+              {isSpeaking ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              {isSpeaking ? 'Stop' : 'Listen'}
+            </button>
+            <button
+              onClick={copy}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-zinc-400 opacity-100 transition hover:text-zinc-700 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 dark:hover:text-zinc-200"
+              aria-label="Copy answer"
+            >
+              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          </div>
         </div>
 
         {m.accuracy && (m.accuracy.web || m.accuracy.claims.length > 0) && (

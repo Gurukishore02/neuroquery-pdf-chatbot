@@ -35,10 +35,14 @@ const app = express();
 const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
-// Only accept large JSON payloads on the authenticated document upload route; cap all other routes at 1 MB.
+// Only accept large JSON payloads on authenticated upload / voice routes; cap all other routes at 1 MB.
 const jsonSmall = express.json({ limit: '1mb' });
 const jsonUpload = express.json({ limit: '70mb' });
-app.use((req, res, next) => (req.method === 'POST' && req.path === '/api/documents' ? next() : jsonSmall(req, res, next)));
+const jsonVoice = express.json({ limit: '25mb' });
+const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
+app.use((req, res, next) =>
+  req.method === 'POST' && (req.path === '/api/documents' || req.path === '/api/audio/transcribe') ? next() : jsonSmall(req, res, next)
+);
 // Hosting platforms sit behind a proxy: trust it so req.ip / req.secure reflect the visitor.
 app.set('trust proxy', 1);
 
@@ -100,6 +104,7 @@ function rateLimit(name: string, perMinute: number): express.RequestHandler {
 const chatLimiter = rateLimit('questions', Number(process.env.RATE_LIMIT_CHAT) || 20);
 const uploadLimiter = rateLimit('upload', Number(process.env.RATE_LIMIT_UPLOAD) || 6);
 const authLimiter = rateLimit('sign-in', Number(process.env.RATE_LIMIT_AUTH) || 10);
+const voiceLimiter = rateLimit('voice', Number(process.env.RATE_LIMIT_VOICE) || 20);
 
 // ---------------------------------------------------------------------------
 // Documents: samples (shared, generated at startup) + per-user uploads (DB + disk)
@@ -771,6 +776,35 @@ app.delete('/api/chats/:chatId', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Voice: Multilingual Speech-to-Text (Groq Whisper)
+// ---------------------------------------------------------------------------
+app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
+  try {
+    const { audioBase64, mimeType, language } = req.body ?? {};
+    if (typeof audioBase64 !== 'string' || !audioBase64) {
+      res.status(400).json({ error: 'Audio data is required.' });
+      return;
+    }
+    const audio = Buffer.from(stripDataUrl(audioBase64), 'base64');
+    if (audio.length === 0) {
+      res.status(400).json({ error: 'Recorded audio is empty.' });
+      return;
+    }
+    if (audio.length > MAX_AUDIO_BYTES) {
+      res.status(413).json({ error: 'Audio recording is larger than the 15 MB limit.' });
+      return;
+    }
+    const safeMime = typeof mimeType === 'string' && mimeType.startsWith('audio/') ? mimeType : 'audio/webm';
+    const langCode = typeof language === 'string' ? language.trim().slice(0, 12) : undefined;
+    const whisperLang = langCode && langCode !== 'auto' ? langCode.split('-')[0].toLowerCase() : undefined;
+    const result = await insight.transcribeAudio({ audio, mimeType: safeMime, language: whisperLang });
+    res.json(result);
+  } catch (err) {
+    sendError(res, err, 'Could not transcribe the audio.');
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
 /**
@@ -784,6 +818,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
   try {
     const { documentId, question, chatId: rawChatId } = req.body ?? {};
     const useWeb = req.body?.webSearch !== false;
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 60) : undefined;
     if (typeof question !== 'string' || !question.trim()) {
       res.status(400).json({ error: 'Question is required.' });
       return;
@@ -875,6 +910,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       history,
       figures: figureInfo,
       web,
+      language,
     });
 
     const meta = {
