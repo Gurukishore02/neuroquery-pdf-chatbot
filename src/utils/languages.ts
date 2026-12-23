@@ -21,6 +21,9 @@ export const VOICE_LANGUAGES: VoiceLanguage[] = [
   { code: 'ml-IN', label: 'Malayalam', nativeLabel: 'മലയാളം', promptName: 'Malayalam (മലയാളം)', script: /[\u0D00-\u0D7F]/ },
   { code: 'bn-IN', label: 'Bengali', nativeLabel: 'বাংলা', promptName: 'Bengali (বাংলা)', script: /[\u0980-\u09FF]/ },
   { code: 'mr-IN', label: 'Marathi', nativeLabel: 'मराठी', promptName: 'Marathi (मराठी)' },
+  { code: 'gu-IN', label: 'Gujarati', nativeLabel: 'ગુજરાતી', promptName: 'Gujarati (ગુજરાતી)', script: /[\u0A80-\u0AFF]/ },
+  { code: 'pa-IN', label: 'Punjabi', nativeLabel: 'ਪੰਜਾਬੀ', promptName: 'Punjabi (ਪੰਜਾਬੀ)', script: /[\u0A00-\u0A7F]/ },
+  { code: 'ur-PK', label: 'Urdu', nativeLabel: 'اردو', promptName: 'Urdu (اردو)' },
   { code: 'es-ES', label: 'Spanish', nativeLabel: 'Español', promptName: 'Spanish (Español)' },
   { code: 'fr-FR', label: 'French', nativeLabel: 'Français', promptName: 'French (Français)' },
   { code: 'de-DE', label: 'German', nativeLabel: 'Deutsch', promptName: 'German (Deutsch)' },
@@ -50,11 +53,16 @@ export function matchWhisperLanguage(raw?: string): VoiceLanguage | undefined {
   });
 }
 
-/** Detects a BCP-47 locale from Unicode script runs inside text (used when voice language is "auto"). */
-export function detectSpeechLang(text: string, preferred: string): string {
-  if (preferred && preferred !== 'auto') return preferred;
+/** Returns a BCP-47 code ONLY when a distinctive non-Latin script appears in the text. */
+export function detectScriptLang(text: string): string | undefined {
   for (const lang of VOICE_LANGUAGES) {
     if (lang.script && lang.script.test(text)) return lang.code;
   }
-  return 'en-US';
+  return undefined;
+}
+
+/** Detects a BCP-47 locale from Unicode script runs inside text (used when voice language is "auto"). */
+export function detectSpeechLang(text: string, preferred: string): string {
+  if (preferred && preferred !== 'auto') return preferred;
+  return detectScriptLang(text) ?? 'en-US';
 }

@@ -172,12 +172,24 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           const cleaned = text.trim();
           if (!cleaned) return;
           if (detectedLang && voiceLangRef.current === 'auto') {
-            detectedLangRef.current = detectedLang;
+            // Do NOT force an English override in auto-detect mode: if the user spoke romanized Telugu/Hindi
+            // (Tenglish/Hinglish), keeping 'auto' lets the LLM reply in the exact language they used.
+            const isEnglish = detectedLang.startsWith('en-');
+            const effectiveOverride = isEnglish ? undefined : detectedLang;
+            detectedLangRef.current = effectiveOverride;
             setDetectedLangLabel(findVoiceLanguage(detectedLang).nativeLabel);
-          } else {
-            detectedLangRef.current = undefined;
-            setDetectedLangLabel(null);
+            if (autoSend || voiceModeRef.current) {
+              setInput('');
+              onAskRef.current(cleaned, effectiveOverride);
+            } else {
+              const base = baseInputRef.current;
+              setInput(base ? `${base} ${cleaned}` : cleaned);
+              textareaRef.current?.focus();
+            }
+            return;
           }
+          detectedLangRef.current = undefined;
+          setDetectedLangLabel(null);
           if (autoSend || voiceModeRef.current) {
             setInput('');
             onAskRef.current(cleaned, detectedLang);
@@ -368,9 +380,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               />
               <span className="flex-1 truncate">
                 {voiceState === 'listening'
-                  ? `Listening (${findVoiceLanguage(voiceLang).nativeLabel})${voiceEngine === 'whisper' ? ' — auto-stops on silence' : '…'}`
+                  ? voiceEngine === 'whisper'
+                    ? 'Auto-detect listening — speak in any language (stops on silence)'
+                    : `Listening (${findVoiceLanguage(voiceLang).nativeLabel})…`
                   : voiceState === 'transcribing'
-                  ? 'Detecting language & transcribing…'
+                  ? 'Auto-detecting language & transcribing…'
                   : voiceState === 'speaking'
                   ? `Speaking answer aloud${detectedLangLabel ? ` (${detectedLangLabel})` : ''}…`
                   : `Voice mode active${detectedLangLabel ? ` · ${detectedLangLabel}` : ''} — waiting for answer…`}
@@ -435,8 +449,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             </label>
 
             {detectedLangLabel && voiceLang === 'auto' && (
-              <span className="badge" title="Last language detected from your speech">
-                {detectedLangLabel}
+              <span className="badge border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300" title="Language detected from your last voice input">
+                Detected: {detectedLangLabel}
               </span>
             )}
 

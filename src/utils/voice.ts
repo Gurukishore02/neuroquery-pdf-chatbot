@@ -6,7 +6,7 @@
  *     or MediaRecorder + silence auto-stop (VAD) -> /api/audio/transcribe (Groq Whisper, works in every browser
  *     and returns the detected spoken language!).
  */
-import { detectSpeechLang, matchWhisperLanguage } from './languages.ts';
+import { detectScriptLang, detectSpeechLang, matchWhisperLanguage } from './languages.ts';
 import { api } from './api.ts';
 import { stripDataUrl } from './formatters.ts';
 
@@ -276,6 +276,7 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (AudioCtx) {
       audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 512;
@@ -283,8 +284,10 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
       const buf = new Uint8Array(analyser.fftSize);
       let heardSpeech = false;
       let silenceMs = 0;
-      let startedAt = Date.now();
-      const SPEECH_THRESHOLD = 0.025;
+      let ambientSum = 0;
+      let ambientSamples = 0;
+      const startedAt = Date.now();
+      const MIN_SPEECH_THRESHOLD = 0.012;
       const SILENCE_STOP_MS = 1800;
 
       vadTimer = setInterval(() => {
@@ -296,14 +299,21 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
           sumSq += v * v;
         }
         const rms = Math.sqrt(sumSq / buf.length);
-        if (rms > SPEECH_THRESHOLD) {
+        // Calibrate ambient noise floor over the first ~450 ms so quiet laptop mics work reliably.
+        if (ambientSamples < 3) {
+          ambientSum += rms;
+          ambientSamples++;
+          return;
+        }
+        const noiseFloor = ambientSum / ambientSamples;
+        const threshold = Math.max(MIN_SPEECH_THRESHOLD, Math.min(0.05, noiseFloor * 2.5));
+        if (rms > threshold) {
           heardSpeech = true;
           silenceMs = 0;
         } else if (heardSpeech) {
           silenceMs += 150;
           if (silenceMs >= SILENCE_STOP_MS) safeStop();
-        } else if (Date.now() - startedAt > 10_000) {
-          // Nobody spoke for 10 seconds -> stop cleanly.
+        } else if (Date.now() - startedAt > 12_000) {
           safeStop();
         }
       }, 150);
@@ -338,9 +348,15 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
       const base64 = await blobToBase64(blob);
       const res = await api.transcribeAudio(base64, blob.type || 'audio/webm', langCode);
       if (cancelled) return;
-      const detected = matchWhisperLanguage(res.language)?.code;
-      if (res.text) cb.onResult(res.text, detected);
-      else cb.onError('Could not hear any clear speech. Please try again.');
+      if (res.text) {
+        // Trust actual Unicode script in the transcript first (e.g. Telugu/Hindi/Tamil), then Whisper's metadata.
+        const scriptLang = detectScriptLang(res.text);
+        const whisperLang = matchWhisperLanguage(res.language)?.code;
+        const detected = scriptLang || whisperLang;
+        cb.onResult(res.text, detected);
+      } else {
+        cb.onError('Could not hear any clear speech. Please try again.');
+      }
     } catch (err: any) {
       if (!cancelled) cb.onError(err?.message || 'Speech transcription failed.');
     } finally {
@@ -348,7 +364,8 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
     }
   };
 
-  recorder.start();
+  // Use a 250 ms timeslice so short utterances always flush audio chunks before stop.
+  recorder.start(250);
 
   return {
     engine: 'whisper',
@@ -394,9 +411,27 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
       cb.onInterim?.(latestInterim);
     };
 
+    let fallingBack = false;
+    let fallbackCtrl: SttController | null = null;
+
     rec.onerror = (e: any) => {
-      if (cancelled) return;
+      if (cancelled || fallingBack) return;
       if (e.error === 'aborted') return;
+      if (e.error === 'language-not-supported' && hasMediaRecorder()) {
+        // Automatically switch to Groq Whisper when the browser doesn't support the chosen language.
+        fallingBack = true;
+        try { rec.abort(); } catch { /* ignore */ }
+        startWhisperStt(langCode, cb)
+          .then((ctrl) => {
+            if (cancelled) ctrl.cancel();
+            else fallbackCtrl = ctrl;
+          })
+          .catch((err: any) => {
+            cb.onError(err?.message || 'Voice recognition failed.');
+            cb.onEnd?.();
+          });
+        return;
+      }
       if (e.error === 'no-speech') {
         cb.onError('No speech detected. Try again.');
       } else if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
@@ -407,12 +442,12 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
     };
 
     rec.onend = () => {
-      if (ended) return;
+      if (ended || fallingBack) return;
       ended = true;
       const text = (finalText || latestInterim).trim();
       if (!cancelled && text && !emitted) {
         emitted = true;
-        cb.onResult(text, langCode);
+        cb.onResult(text, detectScriptLang(text) || langCode);
       }
       cb.onEnd?.();
     };
@@ -421,6 +456,10 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
     return {
       engine: 'browser',
       stop: () => {
+        if (fallbackCtrl) {
+          fallbackCtrl.stop();
+          return;
+        }
         try {
           rec.stop();
         } catch {
@@ -429,6 +468,10 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
       },
       cancel: () => {
         cancelled = true;
+        if (fallbackCtrl) {
+          fallbackCtrl.cancel();
+          return;
+        }
         try {
           rec.abort();
         } catch {

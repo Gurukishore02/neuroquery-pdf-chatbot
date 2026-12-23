@@ -458,6 +458,7 @@ export async function transcribeAudio(input: {
     form.append('file', new Blob([new Uint8Array(input.audio)], { type: baseMime || 'audio/webm' }), `speech.${ext}`);
     form.append('model', model);
     form.append('response_format', 'verbose_json');
+    form.append('temperature', '0');
     if (lang) form.append('language', lang);
 
     let res: Response;
@@ -475,10 +476,12 @@ export async function transcribeAudio(input: {
 
     const data: any = await res.json().catch(() => ({}));
     if (res.ok) {
-      return {
-        text: String(data?.text || '').trim(),
-        language: typeof data?.language === 'string' ? data.language : undefined,
-      };
+      const text = String(data?.text || '').trim();
+      const detectedLanguage = typeof data?.language === 'string' ? data.language : undefined;
+      if (process.env.DEBUG_AI) {
+        console.log(`[transcribe] model=${model} requested=${lang ?? 'auto'} detected=${detectedLanguage ?? 'none'} chars=${text.length}`);
+      }
+      return { text, language: detectedLanguage };
     }
 
     const msg = data?.error?.message || `Transcription failed (${res.status}).`;
