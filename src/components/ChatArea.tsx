@@ -64,6 +64,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [voiceLang, setVoiceLangState] = useState(getVoiceLang);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'speaking'>('idle');
   const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
+  const [micLevel, setMicLevel] = useState(0);
   const [voiceMode, setVoiceMode] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [detectedLangLabel, setDetectedLangLabel] = useState<string | null>(null);
@@ -103,12 +104,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     setSpeakingMsgId(null);
     setVoiceState('idle');
     setVoiceEngine(null);
+    setMicLevel(0);
   };
 
   // Stop voice cleanly on unmount.
   useEffect(() => () => stopAllVoice(), []);
 
   const changeVoiceLang = (code: string) => {
+    if (voiceState === 'listening' || voiceState === 'transcribing') {
+      stopAllVoice();
+    }
     setVoiceLangState(code);
     setVoiceLang(code);
     detectedLangRef.current = undefined;
@@ -165,7 +170,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           const base = baseInputRef.current;
           setInput(base ? `${base} ${text}` : text);
         },
-        onTranscribing: () => setVoiceState('transcribing'),
+        onTranscribing: () => {
+          setMicLevel(0);
+          setVoiceState('transcribing');
+        },
+        onLevel: (lvl) => setMicLevel(lvl),
         onResult: (text, detectedLang) => {
           if (gotResult) return;
           gotResult = true;
@@ -381,7 +390,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               <span className="flex-1 truncate">
                 {voiceState === 'listening'
                   ? voiceEngine === 'whisper'
-                    ? 'Auto-detect listening — speak in any language (stops on silence)'
+                    ? 'Auto-detect listening — speak in any language (stops on silence or click Stop)'
                     : `Listening (${findVoiceLanguage(voiceLang).nativeLabel})…`
                   : voiceState === 'transcribing'
                   ? 'Auto-detecting language & transcribing…'
@@ -389,6 +398,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   ? `Speaking answer aloud${detectedLangLabel ? ` (${detectedLangLabel})` : ''}…`
                   : `Voice mode active${detectedLangLabel ? ` · ${detectedLangLabel}` : ''} — waiting for answer…`}
               </span>
+              {voiceState === 'listening' && voiceEngine === 'whisper' && (
+                <div className="h-1.5 w-16 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700" aria-hidden title="Microphone level">
+                  <div className="h-full rounded-full bg-emerald-500 transition-[width] duration-100" style={{ width: `${Math.round(micLevel * 100)}%` }} />
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => {

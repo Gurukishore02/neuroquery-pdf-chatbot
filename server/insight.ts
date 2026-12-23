@@ -476,11 +476,15 @@ export async function transcribeAudio(input: {
 
     const data: any = await res.json().catch(() => ({}));
     if (res.ok) {
-      const text = String(data?.text || '').trim();
+      const rawText = String(data?.text || '').trim();
+      const segments: any[] = Array.isArray(data?.segments) ? data.segments : [];
+      const allNoSpeech = segments.length > 0 && segments.every((s) => Number(s?.no_speech_prob) >= 0.75);
+      // Filter Whisper silence hallucinations (punctuation-only or high no_speech_prob like "you").
+      const text = !allNoSpeech && /[\p{L}\p{N}]/u.test(rawText) ? rawText : '';
       const detectedLanguage = typeof data?.language === 'string' ? data.language : undefined;
-      if (process.env.DEBUG_AI) {
-        console.log(`[transcribe] model=${model} requested=${lang ?? 'auto'} detected=${detectedLanguage ?? 'none'} chars=${text.length}`);
-      }
+      console.log(
+        `[transcribe] model=${model} req=${lang ?? 'auto'} detected=${detectedLanguage ?? 'none'} bytes=${input.audio.length} mime=${baseMime} chars=${text.length}${allNoSpeech ? ' (no_speech filtered)' : ''}`
+      );
       return { text, language: detectedLanguage };
     }
 

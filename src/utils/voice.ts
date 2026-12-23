@@ -190,6 +190,8 @@ export interface SttController {
 export interface SttCallbacks {
   onInterim?: (text: string) => void;
   onTranscribing?: () => void;
+  /** Normalized microphone volume (0-1) while recording with Whisper. */
+  onLevel?: (level: number) => void;
   /** `detectedLang` is the matched BCP-47 code (e.g. "te-IN") when Whisper auto-detects the language. */
   onResult: (text: string, detectedLang?: string) => void;
   onError: (message: string) => void;
@@ -284,11 +286,9 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
       const buf = new Uint8Array(analyser.fftSize);
       let heardSpeech = false;
       let silenceMs = 0;
-      let ambientSum = 0;
-      let ambientSamples = 0;
       const startedAt = Date.now();
-      const MIN_SPEECH_THRESHOLD = 0.012;
-      const SILENCE_STOP_MS = 1800;
+      const SPEECH_THRESHOLD = 0.015;
+      const SILENCE_STOP_MS = 1600;
 
       vadTimer = setInterval(() => {
         if (cancelled || stopped || recorder.state !== 'recording') return;
@@ -299,21 +299,14 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
           sumSq += v * v;
         }
         const rms = Math.sqrt(sumSq / buf.length);
-        // Calibrate ambient noise floor over the first ~450 ms so quiet laptop mics work reliably.
-        if (ambientSamples < 3) {
-          ambientSum += rms;
-          ambientSamples++;
-          return;
-        }
-        const noiseFloor = ambientSum / ambientSamples;
-        const threshold = Math.max(MIN_SPEECH_THRESHOLD, Math.min(0.05, noiseFloor * 2.5));
-        if (rms > threshold) {
+        cb.onLevel?.(Math.min(1, rms * 10));
+        if (rms > SPEECH_THRESHOLD) {
           heardSpeech = true;
           silenceMs = 0;
         } else if (heardSpeech) {
           silenceMs += 150;
           if (silenceMs >= SILENCE_STOP_MS) safeStop();
-        } else if (Date.now() - startedAt > 12_000) {
+        } else if (Date.now() - startedAt > 15_000) {
           safeStop();
         }
       }, 150);
@@ -337,25 +330,29 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
       cb.onEnd?.();
       return;
     }
-    const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
+    const rawMime = recorder.mimeType || mimeType || 'audio/webm';
+    const cleanMime = rawMime.split(';')[0].trim().toLowerCase() || 'audio/webm';
+    const blob = new Blob(chunks, { type: cleanMime });
+    cb.onLevel?.(0);
     if (blob.size < 400) {
-      cb.onError('No audio was captured. Try speaking a bit closer to the microphone.');
+      cb.onError('No audio was captured. Check that your microphone is not muted and try again.');
       cb.onEnd?.();
       return;
     }
     cb.onTranscribing?.();
     try {
       const base64 = await blobToBase64(blob);
-      const res = await api.transcribeAudio(base64, blob.type || 'audio/webm', langCode);
+      const res = await api.transcribeAudio(base64, cleanMime, langCode);
       if (cancelled) return;
-      if (res.text) {
+      const cleanText = String(res.text || '').trim();
+      if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
         // Trust actual Unicode script in the transcript first (e.g. Telugu/Hindi/Tamil), then Whisper's metadata.
-        const scriptLang = detectScriptLang(res.text);
+        const scriptLang = detectScriptLang(cleanText);
         const whisperLang = matchWhisperLanguage(res.language)?.code;
         const detected = scriptLang || whisperLang;
-        cb.onResult(res.text, detected);
+        cb.onResult(cleanText, detected);
       } else {
-        cb.onError('Could not hear any clear speech. Please try again.');
+        cb.onError('Could not hear any clear speech. Speak closer to the microphone and try again.');
       }
     } catch (err: any) {
       if (!cancelled) cb.onError(err?.message || 'Speech transcription failed.');
