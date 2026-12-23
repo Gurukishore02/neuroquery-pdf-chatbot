@@ -40,6 +40,86 @@ let activeBufferSource: AudioBufferSourceNode | null = null;
 let activeTtsAbort: AbortController | null = null;
 let sharedAudioCtx: AudioContext | null = null;
 
+// Client-side LRU cache + in-flight deduplication so clicking "Explain" plays instantly
+// once an answer's audio has been prefetched in the background.
+const TTS_BLOB_CACHE_MAX = 16;
+const ttsBlobCache = new Map<string, Blob>();
+const ttsInFlight = new Map<string, Promise<Blob>>();
+
+function ttsKey(text: string, voice: string, romanized: boolean, language: string, explain: boolean): string {
+  return `${voice}|${romanized ? '1' : '0'}|${explain ? '1' : '0'}|${language || 'auto'}|${stripMarkdownForSpeech(text).slice(0, 1800)}`;
+}
+
+function cacheBlobGet(key: string): Blob | undefined {
+  const hit = ttsBlobCache.get(key);
+  if (!hit) return undefined;
+  ttsBlobCache.delete(key);
+  ttsBlobCache.set(key, hit);
+  return hit;
+}
+
+function cacheBlobSet(key: string, blob: Blob) {
+  if (ttsBlobCache.has(key)) ttsBlobCache.delete(key);
+  else if (ttsBlobCache.size >= TTS_BLOB_CACHE_MAX) {
+    const oldest = ttsBlobCache.keys().next().value;
+    if (oldest !== undefined) ttsBlobCache.delete(oldest);
+  }
+  ttsBlobCache.set(key, blob);
+}
+
+/**
+ * Fetches (or reuses cached / in-flight) Gemini TTS WAV audio for a message.
+ * Deduplicates simultaneous prefetch + click requests so we never call the server twice.
+ */
+function fetchOrReuseTtsBlob(
+  text: string,
+  voice: string,
+  romanized: boolean,
+  language: string,
+  explain: boolean,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const key = ttsKey(text, voice, romanized, language, explain);
+  const cached = cacheBlobGet(key);
+  if (cached) return Promise.resolve(cached);
+
+  const existing = ttsInFlight.get(key);
+  if (existing) return existing;
+
+  const p = api
+    .synthesizeSpeech(text, voice, romanized, signal, { language, explain })
+    .then((blob) => {
+      cacheBlobSet(key, blob);
+      return blob;
+    })
+    .finally(() => {
+      ttsInFlight.delete(key);
+    });
+  ttsInFlight.set(key, p);
+  return p;
+}
+
+/**
+ * Silently pre-generates Gemini TTS audio in the background right after an answer arrives,
+ * so clicking "Explain" starts speaking almost instantaneously.
+ */
+export function prefetchSpeech(
+  text: string,
+  opts: { voice?: string; romanized?: boolean; language?: string; explain?: boolean } = {}
+): void {
+  const voice = opts.voice || 'Kore';
+  if (voice === 'browser') return;
+  const clean = stripMarkdownForSpeech(text);
+  if (!clean) return;
+  const romanized = Boolean(opts.romanized);
+  const language = opts.language || 'auto';
+  const explain = opts.explain === true;
+  // Intentionally no AbortSignal so switching focus doesn't cancel background prefetch.
+  void fetchOrReuseTtsBlob(text, voice, romanized, language, explain).catch(() => {
+    /* best-effort prefetch: click handler will retry or fall back gracefully */
+  });
+}
+
 /** Call inside a user click gesture so async Gemini WAV audio is never blocked by autoplay policies. */
 export function unlockAudio(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -245,11 +325,15 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
     return speakWithBrowser(text, preferredLang, rate, session, opts);
   }
 
-  const controller = new AbortController();
+  const key = ttsKey(text, voice, Boolean(opts.romanized), opts.language || 'auto', opts.explain === true);
+  const hasCached = Boolean(cacheBlobGet(key));
+  const hasInFlight = ttsInFlight.has(key);
+  // If audio is already prefetched, avoid aborting it; only pass AbortSignal when starting a fresh call.
+  const controller = !hasCached && !hasInFlight ? new AbortController() : null;
   activeTtsAbort = controller;
   // Unlock shared AudioContext immediately within the current user gesture.
   const ctx = unlockAudio();
-  opts.onLoading?.();
+  if (!hasCached) opts.onLoading?.();
 
   const playWithHtmlAudio = (blob: Blob) => {
     const url = URL.createObjectURL(blob);
@@ -287,8 +371,7 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
     });
   };
 
-  api
-    .synthesizeSpeech(text, voice, opts.romanized, controller.signal, { language: opts.language, explain: opts.explain })
+  fetchOrReuseTtsBlob(text, voice, Boolean(opts.romanized), opts.language || 'auto', opts.explain === true, controller?.signal)
     .then(async (blob) => {
       if (session !== speechSession) return;
       activeTtsAbort = null;
@@ -473,7 +556,7 @@ export async function startGeminiStt(langCode: string, cb: SttCallbacks, documen
   let silenceMs = 0;
   const startedAt = Date.now();
   const SPEECH_THRESHOLD = 0.015;
-  const SILENCE_STOP_MS = 1600;
+  const SILENCE_STOP_MS = 1000;
   const pcmChunks: Float32Array[] = [];
 
   const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -538,7 +621,7 @@ export async function startGeminiStt(langCode: string, cb: SttCallbacks, documen
       if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
       const captureRate = audioCtx.sampleRate;
       source = audioCtx.createMediaStreamSource(stream);
-      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      processor = audioCtx.createScriptProcessor(2048, 1, 1);
       // Connect through a zero-gain node so audio isn't echoed back to speakers.
       const mute = audioCtx.createGain();
       mute.gain.value = 0;

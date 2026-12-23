@@ -279,12 +279,16 @@ async function buildSpokenExplanation(text: string, targetLanguage?: string, rom
             ],
             generationConfig: { temperature: 0.2, maxOutputTokens: 180 },
           }),
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(6_000),
         }
       );
       if (!res.ok) continue;
       const data: any = await res.json().catch(() => ({}));
-      const out = stripMarkdownForTts(String(data?.candidates?.[0]?.content?.parts?.[0]?.text || ''));
+      const rawOut = (data?.candidates?.[0]?.content?.parts ?? [])
+        .filter((p: any) => !p?.thought)
+        .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+        .join('');
+      const out = stripMarkdownForTts(rawOut);
       if (out) return out.slice(0, 1800);
     } catch {
       /* fall through to original text */
@@ -317,7 +321,10 @@ export async function synthesizeWithGemini(input: {
     return cached;
   }
 
-  const cleanText = input.explain && input.language && input.language !== 'auto'
+  // Fast path: skip the extra LLM rewrite call when the answer is already short & crisp (saves 2-3s).
+  const needsRewrite =
+    input.explain && input.language && input.language !== 'auto' && baseText.length > 360;
+  const cleanText = needsRewrite
     ? await buildSpokenExplanation(baseText, input.language, input.romanized)
     : baseText;
   const styleHint = input.romanized

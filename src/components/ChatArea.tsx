@@ -27,7 +27,7 @@ import {
 import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, WebFindings } from '../types.ts';
 import { getAutoExplain, getRomanized, getTtsRate, getTtsVoice, getVoiceLang, getWebSearch, setAutoExplain, setRomanized, setTtsRate, setTtsVoice, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
 import { findVoiceLanguage, VOICE_LANGUAGES } from '../utils/languages.ts';
-import { speakText, startStt, stopSpeaking, TTS_RATES, TTS_VOICES, unlockAudio, type SttController } from '../utils/voice.ts';
+import { prefetchSpeech, speakText, startStt, stopSpeaking, TTS_RATES, TTS_VOICES, unlockAudio, type SttController } from '../utils/voice.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { AccuracyPanel } from './AccuracyPanel.tsx';
 import { displayName, safeHttpUrl } from '../utils/formatters.ts';
@@ -203,17 +203,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     });
   };
 
-  const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string, explainMode = true) => {
-    if (speakingMsgId === m.id && !loopAfter) {
-      stopSpeaking();
-      setSpeakingMsgId(null);
-      setVoiceState('idle');
-      return;
-    }
-    unlockAudio();
-    sttRef.current?.cancel();
-    sttRef.current = null;
-    setVoiceNotice(null);
+  const resolveSpeechParams = (m: ChatMessage, langOverride?: string, explainMode = true) => {
     const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
     const chosenCode = langOverride || voiceLangRef.current;
     const chosenLang = findVoiceLanguage(chosenCode);
@@ -225,12 +215,33 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           ? false
           : romanizedRef.current;
     const preferred = romanizedRef.current && !/[\u0900-\u0DFF]/.test(fullText) && chosenCode === 'auto' ? 'en-IN' : chosenCode;
+    return {
+      fullText,
+      preferred,
+      ttsRomanized,
+      language: chosenLang.promptName || 'auto',
+      explain: explainMode && Boolean(chosenLang.promptName),
+    };
+  };
+
+  const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string, explainMode = true) => {
+    if (speakingMsgId === m.id && !loopAfter) {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      setVoiceState('idle');
+      return;
+    }
+    unlockAudio();
+    sttRef.current?.cancel();
+    sttRef.current = null;
+    setVoiceNotice(null);
+    const { fullText, preferred, ttsRomanized, language, explain } = resolveSpeechParams(m, langOverride, explainMode);
     const { lang, matchedVoice } = speakText(fullText, preferred, {
       voice: ttsVoiceRef.current,
       rate: ttsRateRef.current,
       romanized: ttsRomanized,
-      language: chosenLang.promptName || 'auto',
-      explain: explainMode && Boolean(chosenLang.promptName),
+      language,
+      explain,
       onLoading: () => {
         setSpeakingMsgId(m.id);
         setVoiceState('loading-tts');
@@ -380,14 +391,27 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   // In Voice Mode (STS) or when Auto-explain is ON, automatically explain each new assistant answer aloud.
+  // Otherwise, silently prefetch the voice explanation right away so clicking "Explain" plays instantly!
   useEffect(() => {
     const justFinished = wasAskingRef.current && !isAsking;
     wasAskingRef.current = isAsking;
-    if (!justFinished || (!voiceMode && !autoExplainRef.current)) return;
+    if (!justFinished) return;
     const last = messages[messages.length - 1];
-    if (last && last.role === 'assistant' && !last.isError && last.id !== lastSpokenIdRef.current) {
-      lastSpokenIdRef.current = last.id;
-      speakMessage(last, voiceMode, detectedLangRef.current, true);
+    if (last && last.role === 'assistant' && !last.isError) {
+      if (voiceMode || autoExplainRef.current) {
+        if (last.id !== lastSpokenIdRef.current) {
+          lastSpokenIdRef.current = last.id;
+          speakMessage(last, voiceMode, detectedLangRef.current, true);
+        }
+      } else if (ttsVoiceRef.current !== 'browser') {
+        const { fullText, ttsRomanized, language, explain } = resolveSpeechParams(last, detectedLangRef.current, true);
+        prefetchSpeech(fullText, {
+          voice: ttsVoiceRef.current,
+          romanized: ttsRomanized,
+          language,
+          explain,
+        });
+      }
     } else if (last?.isError && voiceMode) {
       setVoiceMode(false);
     }

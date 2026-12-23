@@ -296,33 +296,48 @@ export interface WebResult {
   sources: WebSource[];
 }
 
+// Circuit breaker: when Google Search grounding quota is exhausted on free-tier keys,
+// skip retrying it for 5 minutes so every question responds 2-5 seconds faster.
+let searchCooldownUntil = 0;
+
 export async function searchWeb(question: string, documentTopic: string): Promise<WebResult> {
-  const data = await geminiChain(
-    SEARCH_MODELS,
-    {
-      tools: [{ google_search: {} }],
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text:
-                'A user is reading a PRIVATE document (it is not on the internet, do not search for it or describe it). ' +
-                `Its general subject: ${documentTopic.slice(0, 300)}\n\n` +
-                `Their question: ${question}\n\n` +
-                'Search the public web for general, current, reliable information on the same topic (industry data, standards, regulations, typical values, definitions). ' +
-                "If the question is about the document's own internal facts (its own sales figures, people, regions, targets, budgets, plans), those cannot be on the public web: " +
-                "do NOT report other organisations' figures or sample datasets as if they were comparable. Instead give general context only (e.g. what a metric means, typical industry benchmarks), " +
-                'clearly labelled as general context, or reply exactly "No public information applies to this question." ' +
-                'Answer in 3-5 factual sentences with specific figures where available. Do not mention the private document.',
-            },
-          ],
-        },
-      ] satisfies GeminiContent[],
-      generationConfig: { temperature: 0.2, maxOutputTokens: 800 },
-    },
-    { timeoutMs: 30_000, maxWaitMs: 2000 }
-  );
+  if (Date.now() < searchCooldownUntil) {
+    throw new HttpError(429, 'Web search temporarily skipped (quota cooldown).', 'RATE_LIMIT');
+  }
+  let data: any;
+  try {
+    data = await geminiChain(
+      SEARCH_MODELS,
+      {
+        tools: [{ google_search: {} }],
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text:
+                  'A user is reading a PRIVATE document (it is not on the internet, do not search for it or describe it). ' +
+                  `Its general subject: ${documentTopic.slice(0, 300)}\n\n` +
+                  `Their question: ${question}\n\n` +
+                  'Search the public web for general, current, reliable information on the same topic (industry data, standards, regulations, typical values, definitions). ' +
+                  "If the question is about the document's own internal facts (its own sales figures, people, regions, targets, budgets, plans), those cannot be on the public web: " +
+                  "do NOT report other organisations' figures or sample datasets as if they were comparable. Instead give general context only (e.g. what a metric means, typical industry benchmarks), " +
+                  'clearly labelled as general context, or reply exactly "No public information applies to this question." ' +
+                  'Answer in 3-5 factual sentences with specific figures where available. Do not mention the private document.',
+              },
+            ],
+          },
+        ] satisfies GeminiContent[],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 800 },
+      },
+      { timeoutMs: 12_000, maxWaitMs: 0 }
+    );
+  } catch (err: any) {
+    if (err?.code === 'RATE_LIMIT') {
+      searchCooldownUntil = Date.now() + 5 * 60_000;
+    }
+    throw err;
+  }
 
   const summary = textFromGemini(data)
     .replace(/\s+([.,;])/g, '$1')
