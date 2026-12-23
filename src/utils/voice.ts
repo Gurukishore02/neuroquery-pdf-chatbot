@@ -193,7 +193,7 @@ export interface SttCallbacks {
   /** Normalized microphone volume (0-1) while recording with Whisper. */
   onLevel?: (level: number) => void;
   /** `detectedLang` is the matched BCP-47 code (e.g. "te-IN") when Whisper auto-detects the language. */
-  onResult: (text: string, detectedLang?: string) => void;
+  onResult: (text: string, detectedLang?: string, confidence?: 'high' | 'low') => void;
   onError: (message: string) => void;
   onEnd?: () => void;
 }
@@ -215,17 +215,67 @@ function preferredRecorderMime(): string {
   return '';
 }
 
+/** Downsamples float32 PCM samples to 16 kHz mono 16-bit PCM WAV (Whisper's native format). */
+function encodeWav16k(chunks: Float32Array[], inputSampleRate: number): Blob {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  const targetRate = 16000;
+  const ratio = inputSampleRate / targetRate;
+  const outLen = Math.max(1, Math.floor(merged.length / ratio));
+  const buffer = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buffer);
+  const writeStr = (pos: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outLen * 2, true);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(merged.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += merged[j];
+    const sample = Math.max(-1, Math.min(1, sum / (end - start)));
+    view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
 /**
- * Records via microphone (with automatic silence-detection stop) and transcribes via Groq Whisper
- * (/api/audio/transcribe). Works in all browsers and returns the detected spoken language.
+ * Records clean 16 kHz mono WAV audio (echo cancellation, noise suppression, auto gain control,
+ * silence-detection auto-stop) and transcribes via Groq Whisper (/api/audio/transcribe).
+ * Works in all browsers and returns the detected spoken language.
  */
-export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promise<SttController> {
-  if (!hasMediaRecorder()) {
+export async function startWhisperStt(langCode: string, cb: SttCallbacks, documentId?: string): Promise<SttController> {
+  if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is not available in this browser.');
   }
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
   } catch (err: any) {
     throw new Error(
       err?.name === 'NotAllowedError'
@@ -234,123 +284,61 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
     );
   }
 
-  const mimeType = preferredRecorderMime();
-  const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-  const chunks: BlobPart[] = [];
   let cancelled = false;
   let stopped = false;
+  let heardSpeech = false;
+  let silenceMs = 0;
+  const startedAt = Date.now();
+  const SPEECH_THRESHOLD = 0.015;
+  const SILENCE_STOP_MS = 1600;
+  const pcmChunks: Float32Array[] = [];
 
-  // Optional silence-detection (VAD) so auto-detect / Voice Mode stops automatically when you finish speaking.
+  const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
   let audioCtx: AudioContext | null = null;
-  let vadTimer: ReturnType<typeof setInterval> | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let processor: ScriptProcessorNode | null = null;
   let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  let handledFinish = false;
 
-  const stopVad = () => {
-    if (vadTimer) (clearInterval(vadTimer), (vadTimer = null));
+  const finishRecording = async (captureRate: number) => {
+    if (handledFinish) return;
+    handledFinish = true;
     if (maxTimer) (clearTimeout(maxTimer), (maxTimer = null));
+    try { processor?.disconnect(); } catch { /* ignore */ }
+    try { source?.disconnect(); } catch { /* ignore */ }
+    stream.getTracks().forEach((t) => t.stop());
     if (audioCtx) {
       audioCtx.close().catch(() => {});
       audioCtx = null;
     }
-  };
-
-  const cleanupStream = () => {
-    stopVad();
-    stream.getTracks().forEach((t) => t.stop());
-  };
-
-  const safeStop = () => {
-    if (stopped) return;
-    stopped = true;
-    stopVad();
-    if (recorder.state === 'recording') {
-      try {
-        recorder.stop();
-      } catch {
-        cleanupStream();
-      }
-    } else {
-      cleanupStream();
-    }
-  };
-
-  try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (AudioCtx) {
-      audioCtx = new AudioCtx();
-      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      source.connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
-      let heardSpeech = false;
-      let silenceMs = 0;
-      const startedAt = Date.now();
-      const SPEECH_THRESHOLD = 0.015;
-      const SILENCE_STOP_MS = 1600;
-
-      vadTimer = setInterval(() => {
-        if (cancelled || stopped || recorder.state !== 'recording') return;
-        analyser.getByteTimeDomainData(buf);
-        let sumSq = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sumSq += v * v;
-        }
-        const rms = Math.sqrt(sumSq / buf.length);
-        cb.onLevel?.(Math.min(1, rms * 10));
-        if (rms > SPEECH_THRESHOLD) {
-          heardSpeech = true;
-          silenceMs = 0;
-        } else if (heardSpeech) {
-          silenceMs += 150;
-          if (silenceMs >= SILENCE_STOP_MS) safeStop();
-        } else if (Date.now() - startedAt > 15_000) {
-          safeStop();
-        }
-      }, 150);
-    }
-  } catch {
-    /* VAD unavailable: manual Stop button still works */
-  }
-
-  maxTimer = setTimeout(safeStop, 30_000);
-
-  recorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
-  };
-
-  let handledStop = false;
-  recorder.onstop = async () => {
-    if (handledStop) return;
-    handledStop = true;
-    cleanupStream();
+    cb.onLevel?.(0);
     if (cancelled) {
       cb.onEnd?.();
       return;
     }
-    const rawMime = recorder.mimeType || mimeType || 'audio/webm';
-    const cleanMime = rawMime.split(';')[0].trim().toLowerCase() || 'audio/webm';
-    const blob = new Blob(chunks, { type: cleanMime });
-    cb.onLevel?.(0);
-    if (blob.size < 400) {
-      cb.onError('No audio was captured. Check that your microphone is not muted and try again.');
+    if (!heardSpeech || pcmChunks.length === 0) {
+      cb.onError('No speech detected. Check that your microphone is not muted and speak clearly.');
+      cb.onEnd?.();
+      return;
+    }
+    const wavBlob = encodeWav16k(pcmChunks, captureRate);
+    // Require at least ~0.35s of audio (~11 KB at 16 kHz mono 16-bit PCM).
+    if (wavBlob.size < 11_000) {
+      cb.onError('Recording was too short. Please speak a full phrase and try again.');
       cb.onEnd?.();
       return;
     }
     cb.onTranscribing?.();
     try {
-      const base64 = await blobToBase64(blob);
-      const res = await api.transcribeAudio(base64, cleanMime, langCode);
+      const base64 = await blobToBase64(wavBlob);
+      const res = await api.transcribeAudio(base64, 'audio/wav', langCode, documentId);
       if (cancelled) return;
       const cleanText = String(res.text || '').trim();
       if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
-        // Trust actual Unicode script in the transcript first (e.g. Telugu/Hindi/Tamil), then Whisper's metadata.
         const scriptLang = detectScriptLang(cleanText);
         const whisperLang = matchWhisperLanguage(res.language)?.code;
         const detected = scriptLang || whisperLang;
-        cb.onResult(cleanText, detected);
+        cb.onResult(cleanText, detected, res.confidence);
       } else {
         cb.onError('Could not hear any clear speech. Speak closer to the microphone and try again.');
       }
@@ -361,9 +349,107 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
     }
   };
 
-  // Use a 250 ms timeslice so short utterances always flush audio chunks before stop.
-  recorder.start(250);
+  if (AudioCtx) {
+    try {
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const captureRate = audioCtx.sampleRate;
+      source = audioCtx.createMediaStreamSource(stream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      // Connect through a zero-gain node so audio isn't echoed back to speakers.
+      const mute = audioCtx.createGain();
+      mute.gain.value = 0;
 
+      const safeStop = () => {
+        if (stopped) return;
+        stopped = true;
+        void finishRecording(captureRate);
+      };
+
+      processor.onaudioprocess = (e) => {
+        if (cancelled || stopped) return;
+        const data = e.inputBuffer.getChannelData(0);
+        pcmChunks.push(new Float32Array(data));
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) sumSq += data[i] * data[i];
+        const rms = Math.sqrt(sumSq / data.length);
+        cb.onLevel?.(Math.min(1, rms * 10));
+        const chunkMs = (data.length / captureRate) * 1000;
+        if (rms > SPEECH_THRESHOLD) {
+          heardSpeech = true;
+          silenceMs = 0;
+        } else if (heardSpeech) {
+          silenceMs += chunkMs;
+          if (silenceMs >= SILENCE_STOP_MS) safeStop();
+        } else if (Date.now() - startedAt > 15_000) {
+          safeStop();
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(mute);
+      mute.connect(audioCtx.destination);
+      maxTimer = setTimeout(safeStop, 30_000);
+
+      return {
+        engine: 'whisper',
+        stop: safeStop,
+        cancel: () => {
+          cancelled = true;
+          safeStop();
+        },
+      };
+    } catch {
+      try { audioCtx?.close(); } catch { /* ignore */ }
+      audioCtx = null;
+    }
+  }
+
+  // Fallback for browsers without AudioContext: plain MediaRecorder.
+  if (!hasMediaRecorder()) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new Error('Microphone recording is not available in this browser.');
+  }
+  const mimeType = preferredRecorderMime();
+  const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  const chunks: BlobPart[] = [];
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+  const safeStop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (maxTimer) (clearTimeout(maxTimer), (maxTimer = null));
+    if (recorder.state === 'recording') recorder.stop();
+    else stream.getTracks().forEach((t) => t.stop());
+  };
+  recorder.onstop = async () => {
+    stream.getTracks().forEach((t) => t.stop());
+    if (cancelled) {
+      cb.onEnd?.();
+      return;
+    }
+    const cleanMime = (recorder.mimeType || mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+    const blob = new Blob(chunks, { type: cleanMime });
+    cb.onTranscribing?.();
+    try {
+      const base64 = await blobToBase64(blob);
+      const res = await api.transcribeAudio(base64, cleanMime, langCode, documentId);
+      if (cancelled) return;
+      const cleanText = String(res.text || '').trim();
+      if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
+        cb.onResult(cleanText, detectScriptLang(cleanText) || matchWhisperLanguage(res.language)?.code, res.confidence);
+      } else {
+        cb.onError('Could not hear any clear speech. Please try again.');
+      }
+    } catch (err: any) {
+      if (!cancelled) cb.onError(err?.message || 'Speech transcription failed.');
+    } finally {
+      cb.onEnd?.();
+    }
+  };
+  maxTimer = setTimeout(safeStop, 30_000);
+  recorder.start(250);
   return {
     engine: 'whisper',
     stop: safeStop,
@@ -377,10 +463,10 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
 /**
  * Starts multilingual Speech-to-Text:
  *  - Uses zero-quota Browser SpeechRecognition when a specific language is selected and supported.
- *  - Uses Groq Whisper (all browsers, best auto-language detection + silence auto-stop) when language is "auto"
+ *  - Uses Groq Whisper (clean 16 kHz WAV, best auto-language detection + silence auto-stop) when language is "auto"
  *    or if Browser SpeechRecognition is unavailable.
  */
-export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttController> {
+export async function startStt(langCode: string, cb: SttCallbacks, documentId?: string): Promise<SttController> {
   const Ctor = getSpeechRecognitionCtor();
   if (Ctor && langCode !== 'auto') {
     const rec = new Ctor();
@@ -418,7 +504,7 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
         // Automatically switch to Groq Whisper when the browser doesn't support the chosen language.
         fallingBack = true;
         try { rec.abort(); } catch { /* ignore */ }
-        startWhisperStt(langCode, cb)
+        startWhisperStt(langCode, cb, documentId)
           .then((ctrl) => {
             if (cancelled) ctrl.cancel();
             else fallbackCtrl = ctrl;
@@ -478,5 +564,5 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
     };
   }
 
-  return startWhisperStt(langCode, cb);
+  return startWhisperStt(langCode, cb, documentId);
 }

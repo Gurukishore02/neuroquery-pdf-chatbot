@@ -164,64 +164,71 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     baseInputRef.current = autoSend ? '' : input.trim();
     let gotResult = false;
     try {
-      const ctrl = await startStt(voiceLangRef.current, {
-        onInterim: (text) => {
-          if (autoSend || voiceModeRef.current) return; // keep chat box clean during hands-free Voice Mode
-          const base = baseInputRef.current;
-          setInput(base ? `${base} ${text}` : text);
-        },
-        onTranscribing: () => {
-          setMicLevel(0);
-          setVoiceState('transcribing');
-        },
-        onLevel: (lvl) => setMicLevel(lvl),
-        onResult: (text, detectedLang) => {
-          if (gotResult) return;
-          gotResult = true;
-          const cleaned = text.trim();
-          if (!cleaned) return;
-          if (detectedLang && voiceLangRef.current === 'auto') {
-            // Do NOT force an English override in auto-detect mode: if the user spoke romanized Telugu/Hindi
-            // (Tenglish/Hinglish), keeping 'auto' lets the LLM reply in the exact language they used.
-            const isEnglish = detectedLang.startsWith('en-');
-            const effectiveOverride = isEnglish ? undefined : detectedLang;
-            detectedLangRef.current = effectiveOverride;
-            setDetectedLangLabel(findVoiceLanguage(detectedLang).nativeLabel);
+      const ctrl = await startStt(
+        voiceLangRef.current,
+        {
+          onInterim: (text) => {
+            if (autoSend || voiceModeRef.current) return; // keep chat box clean during hands-free Voice Mode
+            const base = baseInputRef.current;
+            setInput(base ? `${base} ${text}` : text);
+          },
+          onTranscribing: () => {
+            setMicLevel(0);
+            setVoiceState('transcribing');
+          },
+          onLevel: (lvl) => setMicLevel(lvl),
+          onResult: (text, detectedLang, confidence) => {
+            if (gotResult) return;
+            gotResult = true;
+            const cleaned = text.trim();
+            if (!cleaned) return;
+            if (confidence === 'low') {
+              setVoiceNotice('Audio clarity was low — please check the text or try speaking a bit closer to the mic.');
+            }
+            if (detectedLang && voiceLangRef.current === 'auto') {
+              // Do NOT force an English override in auto-detect mode: if the user spoke romanized Telugu/Hindi
+              // (Tenglish/Hinglish), keeping 'auto' lets the LLM reply in the exact language they used.
+              const isEnglish = detectedLang.startsWith('en-');
+              const effectiveOverride = isEnglish ? undefined : detectedLang;
+              detectedLangRef.current = effectiveOverride;
+              setDetectedLangLabel(findVoiceLanguage(detectedLang).nativeLabel);
+              if (autoSend || voiceModeRef.current) {
+                setInput('');
+                onAskRef.current(cleaned, effectiveOverride);
+              } else {
+                const base = baseInputRef.current;
+                setInput(base ? `${base} ${cleaned}` : cleaned);
+                textareaRef.current?.focus();
+              }
+              return;
+            }
+            detectedLangRef.current = undefined;
+            setDetectedLangLabel(null);
             if (autoSend || voiceModeRef.current) {
               setInput('');
-              onAskRef.current(cleaned, effectiveOverride);
+              onAskRef.current(cleaned, detectedLang);
             } else {
+              // Replace using snapshot taken before mic started (never append onto interim text!).
               const base = baseInputRef.current;
               setInput(base ? `${base} ${cleaned}` : cleaned);
               textareaRef.current?.focus();
             }
-            return;
-          }
-          detectedLangRef.current = undefined;
-          setDetectedLangLabel(null);
-          if (autoSend || voiceModeRef.current) {
-            setInput('');
-            onAskRef.current(cleaned, detectedLang);
-          } else {
-            // Replace using snapshot taken before mic started (never append onto interim text!).
-            const base = baseInputRef.current;
-            setInput(base ? `${base} ${cleaned}` : cleaned);
-            textareaRef.current?.focus();
-          }
+          },
+          onError: (msg) => {
+            setVoiceNotice(msg);
+            if (voiceModeRef.current && !gotResult) {
+              setVoiceMode(false);
+            }
+          },
+          onEnd: () => {
+            sttRef.current = null;
+            startingRef.current = false;
+            setVoiceEngine(null);
+            setVoiceState((s) => (s === 'speaking' ? s : 'idle'));
+          },
         },
-        onError: (msg) => {
-          setVoiceNotice(msg);
-          if (voiceModeRef.current && !gotResult) {
-            setVoiceMode(false);
-          }
-        },
-        onEnd: () => {
-          sttRef.current = null;
-          startingRef.current = false;
-          setVoiceEngine(null);
-          setVoiceState((s) => (s === 'speaking' ? s : 'idle'));
-        },
-      });
+        docRef.current?.id
+      );
       if (!startingRef.current) {
         // User stopped/cancelled while waiting for mic permission.
         ctrl.cancel();

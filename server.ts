@@ -780,7 +780,7 @@ app.delete('/api/chats/:chatId', (req, res) => {
 // ---------------------------------------------------------------------------
 app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
   try {
-    const { audioBase64, mimeType, language } = req.body ?? {};
+    const { audioBase64, mimeType, language, documentId } = req.body ?? {};
     if (typeof audioBase64 !== 'string' || !audioBase64) {
       res.status(400).json({ error: 'Audio data is required.' });
       return;
@@ -798,7 +798,22 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
     const langCode = typeof language === 'string' ? language.trim().slice(0, 12) : undefined;
     const whisperLang = langCode && langCode !== 'auto' ? langCode.split('-')[0].toLowerCase() : undefined;
     const result = await insight.transcribeAudio({ audio, mimeType: safeMime, language: whisperLang });
-    res.json(result);
+
+    // Best-effort cleanup of phonetic STT errors using the open document's title & summary.
+    let finalText = result.text;
+    let finalLang = result.language;
+    if (finalText) {
+      const doc = typeof documentId === 'string' ? resolveDocument(req.user!, documentId) : undefined;
+      const docCtx = doc ? `${doc.name.replace(/\.pdf$/i, '')}\n${doc.summary || ''}`.trim() : undefined;
+      const refined = await insight.refineTranscript({ text: finalText, whisperLanguage: finalLang, documentContext: docCtx });
+      if (refined.text !== finalText) {
+        console.log(`[transcribe] refined="${refined.text.slice(0, 80)}" lang=${refined.language ?? 'none'}`);
+      }
+      finalText = refined.text;
+      finalLang = refined.language;
+    }
+
+    res.json({ text: finalText, language: finalLang, confidence: result.confidence });
   } catch (err) {
     sendError(res, err, 'Could not transcribe the audio.');
   }

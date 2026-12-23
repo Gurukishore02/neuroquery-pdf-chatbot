@@ -433,12 +433,35 @@ const AUDIO_EXT: Record<string, string> = {
   'audio/flac': 'flac',
 };
 
+const COMMON_SPOKEN_LANGS = new Set([
+  'english', 'telugu', 'hindi', 'tamil', 'kannada', 'malayalam', 'bengali', 'marathi',
+  'gujarati', 'punjabi', 'urdu', 'spanish', 'french', 'german', 'portuguese', 'arabic',
+  'japanese', 'chinese', 'mandarin', 'italian', 'russian', 'korean', 'dutch',
+]);
+
+function scoreWhisperResponse(data: any, rawText: string) {
+  const segments: any[] = Array.isArray(data?.segments) ? data.segments : [];
+  const avgNoSpeech = segments.length
+    ? segments.reduce((s, x) => s + (Number(x?.no_speech_prob) || 0), 0) / segments.length
+    : 0;
+  const avgLogProb = segments.length
+    ? segments.reduce((s, x) => s + (Number.isFinite(Number(x?.avg_logprob)) ? Number(x.avg_logprob) : -0.5), 0) / segments.length
+    : -0.5;
+  const maxCompression = segments.length
+    ? Math.max(...segments.map((x) => Number(x?.compression_ratio) || 0))
+    : 1;
+  const hasLetters = /[\p{L}\p{N}]/u.test(rawText);
+  const repetitive = maxCompression > 2.6;
+  const noisy = !hasLetters || avgNoSpeech >= 0.65 || avgLogProb < -1.15 || repetitive || rawText.length < 2;
+  return { avgNoSpeech, avgLogProb, maxCompression, hasLetters, noisy };
+}
+
 export async function transcribeAudio(input: {
   audio: Buffer;
   mimeType: string;
   /** Optional ISO 639-1 code (e.g. "en", "te", "hi"). Omit / "auto" for auto-detection. */
   language?: string;
-}): Promise<{ text: string; language?: string }> {
+}): Promise<{ text: string; language?: string; confidence: 'high' | 'low' }> {
   if (!hasApiKey()) {
     throw new HttpError(503, 'GROQ_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
   }
@@ -446,14 +469,13 @@ export async function transcribeAudio(input: {
   const ext = AUDIO_EXT[baseMime] ?? 'webm';
   const lang = input.language && /^[a-z]{2}$/i.test(input.language) ? input.language.toLowerCase() : undefined;
 
-  // Auto-detect performs better with whisper-large-v3 first; explicit language uses faster turbo first.
+  // Auto-detect performs best with whisper-large-v3 first; explicit language uses faster turbo first.
   const modelsToTry =
     !lang && WHISPER_MODELS.includes('whisper-large-v3')
       ? ['whisper-large-v3', ...WHISPER_MODELS.filter((m) => m !== 'whisper-large-v3')]
       : WHISPER_MODELS;
 
-  let lastErr: any;
-  for (const model of modelsToTry) {
+  const callWhisper = async (model: string) => {
     const form = new FormData();
     form.append('file', new Blob([new Uint8Array(input.audio)], { type: baseMime || 'audio/webm' }), `speech.${ext}`);
     form.append('model', model);
@@ -461,43 +483,142 @@ export async function transcribeAudio(input: {
     form.append('temperature', '0');
     if (lang) form.append('language', lang);
 
+    const res = await fetch(GROQ_TRANSCRIBE_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+      body: form,
+      signal: AbortSignal.timeout(45_000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    return { res, data };
+  };
+
+  let best: { text: string; language?: string; logProb: number; noSpeech: number; noisy: boolean } | null = null;
+  let lastErr: any;
+
+  for (const model of modelsToTry) {
     let res: Response;
+    let data: any;
     try {
-      res = await fetch(GROQ_TRANSCRIBE_URL, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
-        body: form,
-        signal: AbortSignal.timeout(45_000),
-      });
+      ({ res, data } = await callWhisper(model));
     } catch {
       lastErr = new HttpError(502, 'Could not reach the Groq transcription service.', 'NETWORK');
       continue;
     }
 
-    const data: any = await res.json().catch(() => ({}));
-    if (res.ok) {
-      const rawText = String(data?.text || '').trim();
-      const segments: any[] = Array.isArray(data?.segments) ? data.segments : [];
-      const allNoSpeech = segments.length > 0 && segments.every((s) => Number(s?.no_speech_prob) >= 0.75);
-      // Filter Whisper silence hallucinations (punctuation-only or high no_speech_prob like "you").
-      const text = !allNoSpeech && /[\p{L}\p{N}]/u.test(rawText) ? rawText : '';
-      const detectedLanguage = typeof data?.language === 'string' ? data.language : undefined;
-      console.log(
-        `[transcribe] model=${model} req=${lang ?? 'auto'} detected=${detectedLanguage ?? 'none'} bytes=${input.audio.length} mime=${baseMime} chars=${text.length}${allNoSpeech ? ' (no_speech filtered)' : ''}`
+    if (!res.ok) {
+      const msg = data?.error?.message || `Transcription failed (${res.status}).`;
+      if (res.status === 401 || res.status === 403) {
+        throw new HttpError(502, 'Groq rejected the API key. Check GROQ_API_KEY.', 'BAD_API_KEY');
+      }
+      lastErr = new HttpError(
+        res.status === 429 ? 429 : 502,
+        res.status === 429 ? 'Groq voice rate limit reached. Please wait a moment and try again.' : msg,
+        res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
       );
-      return { text, language: detectedLanguage };
+      if (res.status !== 429 && res.status < 500) break;
+      continue;
     }
 
-    const msg = data?.error?.message || `Transcription failed (${res.status}).`;
-    if (res.status === 401 || res.status === 403) {
-      throw new HttpError(502, 'Groq rejected the API key. Check GROQ_API_KEY.', 'BAD_API_KEY');
-    }
-    lastErr = new HttpError(
-      res.status === 429 ? 429 : 502,
-      res.status === 429 ? 'Groq voice rate limit reached. Please wait a moment and try again.' : msg,
-      res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
+    const rawText = String(data?.text || '').trim();
+    const detectedLanguage = typeof data?.language === 'string' ? data.language : undefined;
+    const score = scoreWhisperResponse(data, rawText);
+    const obscureAutoLang =
+      !lang &&
+      detectedLanguage &&
+      !COMMON_SPOKEN_LANGS.has(detectedLanguage.trim().toLowerCase()) &&
+      score.avgLogProb < -0.5;
+
+    console.log(
+      `[transcribe] model=${model} req=${lang ?? 'auto'} detected=${detectedLanguage ?? 'none'} ` +
+        `logprob=${score.avgLogProb.toFixed(2)} noSpeech=${score.avgNoSpeech.toFixed(2)} ` +
+        `bytes=${input.audio.length} mime=${baseMime} chars=${rawText.length}` +
+        `${score.noisy ? ' [noisy]' : ''}${obscureAutoLang ? ' [obscure]' : ''}`
     );
-    if (res.status !== 429 && res.status < 500) break;
+
+    const candidate = {
+      text: score.noisy ? '' : rawText,
+      language: detectedLanguage,
+      logProb: score.avgLogProb,
+      noSpeech: score.avgNoSpeech,
+      noisy: score.noisy || obscureAutoLang,
+    };
+
+    if (!best || (!candidate.noisy && (best.noisy || candidate.logProb > best.logProb))) {
+      best = candidate;
+    }
+
+    // If primary Whisper strongly says there is no speech, do not fall back to turbo (which hallucinates "Thank you.").
+    if (score.avgNoSpeech >= 0.65) break;
+    // Stop immediately on a clean, confident result; only try the fallback model if noisy or obscure.
+    if (!candidate.noisy && score.avgLogProb > -0.75) break;
   }
-  throw lastErr ?? new HttpError(502, 'Transcription failed.', 'AI_ERROR');
+
+  if (!best) throw lastErr ?? new HttpError(502, 'Transcription failed.', 'AI_ERROR');
+  // Never return an obscure hallucinated language clip with garbage text.
+  const finalLang = best.language && (!lang && !COMMON_SPOKEN_LANGS.has(best.language.trim().toLowerCase()) && best.logProb < -0.5)
+    ? undefined
+    : best.language;
+  return {
+    text: best.noisy && best.logProb < -1.0 ? '' : best.text,
+    language: finalLang,
+    confidence: !best.noisy && best.logProb >= -0.75 ? 'high' : 'low',
+  };
+}
+
+/**
+ * Best-effort post-STT cleanup: fixes obvious phonetic speech-to-text typos (especially mixed
+ * English technical terms inside Telugu/Hindi/Tamil questions) using the document's topic,
+ * and verifies the true spoken language without inventing new content.
+ */
+export async function refineTranscript(input: {
+  text: string;
+  whisperLanguage?: string;
+  documentContext?: string;
+}): Promise<{ text: string; language?: string }> {
+  const original = input.text.trim();
+  if (!original || !hasApiKey()) return { text: original, language: input.whisperLanguage };
+  const models = ['openai/gpt-oss-20b', ...ANSWER_MODELS.filter((m) => m !== 'openai/gpt-oss-20b')];
+  try {
+    const data = await groqChain(
+      models,
+      {
+        temperature: 0,
+        max_completion_tokens: 240,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You clean up raw speech-to-text (STT) transcripts for a document Q&A app. ' +
+              'Fix ONLY obvious phonetic mishearings of words or technical terms matching the document context ' +
+              '(for example, phonetic Telugu spellings of English terms like "నేట్వర్ గేర్" -> "Network Edge", ' +
+              '"సేఫ్టీ అండ్ డీ గ్రేడ్ ఎసెన్స్ ప్రొటెక్షన్" -> "Safety and Degradation Protection", ' +
+              '"వాటర్ కన్వర్జేషన్" -> "water conservation"). ' +
+              'Rules: Keep the SAME language and intent the user spoke (do NOT translate a whole Telugu sentence to English or vice versa). ' +
+              'Do NOT add questions, explanations, or facts not spoken. If the transcript is already clean, return it unchanged. ' +
+              'Reply with JSON only: {"text": string, "language": string (English name like "English", "Telugu", "Hindi", "Tamil", "Spanish", etc.)}.',
+          },
+          {
+            role: 'user',
+            content:
+              `${input.documentContext ? `Document context (for spelling technical terms only):\n${input.documentContext.slice(0, 600)}\n\n` : ''}` +
+              `Whisper language hint: ${input.whisperLanguage || 'unknown'}\n` +
+              `Raw transcript: ${original}`,
+          },
+        ] satisfies Msg[],
+      },
+      { timeoutMs: 8000, maxWaitMs: 1000 }
+    );
+    const parsed = parseJson(data?.choices?.[0]?.message?.content || '{}');
+    const cleaned = typeof parsed.text === 'string' && parsed.text.trim() ? parsed.text.trim() : original;
+    // Sanity guard: reject if the model wildly inflated or emptied the transcript.
+    if (cleaned.length > Math.max(original.length * 2.5, 40) || !/[\p{L}\p{N}]/u.test(cleaned)) {
+      return { text: original, language: input.whisperLanguage };
+    }
+    const lang = typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language.trim() : input.whisperLanguage;
+    return { text: cleaned, language: lang };
+  } catch {
+    return { text: original, language: input.whisperLanguage };
+  }
 }

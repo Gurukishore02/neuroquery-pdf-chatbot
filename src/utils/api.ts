@@ -102,9 +102,12 @@ export const api = {
     request<{ chat: ChatSummary }>(`/api/chats/${encodeURIComponent(chatId)}`, send('PATCH', { title })),
   deleteChat: (chatId: string) => request<{ ok: true }>(`/api/chats/${encodeURIComponent(chatId)}`, send('DELETE')),
 
-  // Voice: Multilingual Speech-to-Text (Groq Whisper)
-  transcribeAudio: (audioBase64: string, mimeType: string, language?: string) =>
-    request<{ text: string; language?: string }>('/api/audio/transcribe', send('POST', { audioBase64, mimeType, language })),
+  // Voice: Multilingual Speech-to-Text (Groq Whisper + optional document-aware cleanup)
+  transcribeAudio: (audioBase64: string, mimeType: string, language?: string, documentId?: string) =>
+    request<{ text: string; language?: string; confidence?: 'high' | 'low' }>(
+      '/api/audio/transcribe',
+      send('POST', { audioBase64, mimeType, language, documentId })
+    ),
 
   // Chat
   ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal, languageOverride?: string) => {
