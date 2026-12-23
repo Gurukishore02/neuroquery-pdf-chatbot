@@ -8,7 +8,7 @@ import type {
   SampleDocumentItem,
   User,
 } from '../types.ts';
-import { getVoiceLang, getWebSearch } from './prefs.ts';
+import { getRomanized, getVoiceLang, getWebSearch } from './prefs.ts';
 import { findVoiceLanguage } from './languages.ts';
 
 /** Optional backend origin for split-origin deploys (e.g. Vercel frontend + Render API). Empty = same origin. */
@@ -102,11 +102,11 @@ export const api = {
     request<{ chat: ChatSummary }>(`/api/chats/${encodeURIComponent(chatId)}`, send('PATCH', { title })),
   deleteChat: (chatId: string) => request<{ ok: true }>(`/api/chats/${encodeURIComponent(chatId)}`, send('DELETE')),
 
-  // Voice: Multilingual Speech-to-Text (Groq Whisper + optional document-aware cleanup)
-  transcribeAudio: (audioBase64: string, mimeType: string, language?: string, documentId?: string) =>
-    request<{ text: string; language?: string; confidence?: 'high' | 'low' }>(
+  // Voice: Multilingual Speech-to-Text (Gemini native audio primary, Groq Whisper fallback)
+  transcribeAudio: (audioBase64: string, mimeType: string, language?: string, documentId?: string, romanized?: boolean) =>
+    request<{ text: string; language?: string; confidence?: 'high' | 'low'; provider?: string }>(
       '/api/audio/transcribe',
-      send('POST', { audioBase64, mimeType, language, documentId })
+      send('POST', { audioBase64, mimeType, language, documentId, romanized: romanized ?? getRomanized() })
     ),
 
   // Chat
@@ -116,7 +116,14 @@ export const api = {
       '/api/chat',
       send(
         'POST',
-        { documentId, question, chatId: chatId || undefined, webSearch: getWebSearch(), language: lang.promptName || 'auto' },
+        {
+          documentId,
+          question,
+          chatId: chatId || undefined,
+          webSearch: getWebSearch(),
+          language: lang.promptName || 'auto',
+          romanized: getRomanized() || lang.code === 'te-roman' || lang.code === 'hi-roman',
+        },
         signal
       )
     );

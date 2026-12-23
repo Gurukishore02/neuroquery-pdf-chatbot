@@ -1,5 +1,6 @@
 const WEB_KEY = 'nq-web-search';
 const VOICE_LANG_KEY = 'nq-voice-lang';
+const ROMANIZED_KEY = 'nq-romanized';
 
 /** Whether answers should include live web search (on by default). */
 export function getWebSearch(): boolean {
@@ -17,4 +18,13 @@ export function getVoiceLang(): string {
 
 export function setVoiceLang(code: string) {
   localStorage.setItem(VOICE_LANG_KEY, code || 'auto');
+}
+
+/** Whether Telugu/Hindi/Indian-language voice & answers use English letters (Tenglish/Hinglish). On by default. */
+export function getRomanized(): boolean {
+  return localStorage.getItem(ROMANIZED_KEY) !== 'off';
+}
+
+export function setRomanized(on: boolean) {
+  localStorage.setItem(ROMANIZED_KEY, on ? 'on' : 'off');
 }

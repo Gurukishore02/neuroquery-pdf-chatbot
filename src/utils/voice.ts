@@ -262,7 +262,7 @@ function encodeWav16k(chunks: Float32Array[], inputSampleRate: number): Blob {
  * silence-detection auto-stop) and transcribes via Groq Whisper (/api/audio/transcribe).
  * Works in all browsers and returns the detected spoken language.
  */
-export async function startWhisperStt(langCode: string, cb: SttCallbacks, documentId?: string): Promise<SttController> {
+export async function startWhisperStt(langCode: string, cb: SttCallbacks, documentId?: string, romanized?: boolean): Promise<SttController> {
   if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is not available in this browser.');
   }
@@ -331,7 +331,7 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
     cb.onTranscribing?.();
     try {
       const base64 = await blobToBase64(wavBlob);
-      const res = await api.transcribeAudio(base64, 'audio/wav', langCode, documentId);
+      const res = await api.transcribeAudio(base64, 'audio/wav', langCode, documentId, romanized);
       if (cancelled) return;
       const cleanText = String(res.text || '').trim();
       if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
@@ -434,7 +434,7 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
     cb.onTranscribing?.();
     try {
       const base64 = await blobToBase64(blob);
-      const res = await api.transcribeAudio(base64, cleanMime, langCode, documentId);
+      const res = await api.transcribeAudio(base64, cleanMime, langCode, documentId, romanized);
       if (cancelled) return;
       const cleanText = String(res.text || '').trim();
       if (cleanText && /[\p{L}\p{N}]/u.test(cleanText)) {
@@ -466,9 +466,13 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks, docume
  *  - Uses Groq Whisper (clean 16 kHz WAV, best auto-language detection + silence auto-stop) when language is "auto"
  *    or if Browser SpeechRecognition is unavailable.
  */
-export async function startStt(langCode: string, cb: SttCallbacks, documentId?: string): Promise<SttController> {
+export async function startStt(langCode: string, cb: SttCallbacks, documentId?: string, romanized?: boolean): Promise<SttController> {
   const Ctor = getSpeechRecognitionCtor();
-  if (Ctor && langCode !== 'auto') {
+  // Browser SpeechRecognition only outputs native scripts (e.g. తెలుగు), so route Romanized (Tenglish/Hinglish)
+  // and Auto-detect requests through Gemini native audio STT instead.
+  const isRomanOption = langCode === 'te-roman' || langCode === 'hi-roman';
+  const needsGemini = langCode === 'auto' || isRomanOption || (Boolean(romanized) && !langCode.startsWith('en-'));
+  if (Ctor && !needsGemini) {
     const rec = new Ctor();
     rec.lang = langCode;
     rec.continuous = false;
@@ -504,7 +508,7 @@ export async function startStt(langCode: string, cb: SttCallbacks, documentId?: 
         // Automatically switch to Groq Whisper when the browser doesn't support the chosen language.
         fallingBack = true;
         try { rec.abort(); } catch { /* ignore */ }
-        startWhisperStt(langCode, cb, documentId)
+        startWhisperStt(langCode, cb, documentId, romanized)
           .then((ctrl) => {
             if (cancelled) ctrl.cancel();
             else fallbackCtrl = ctrl;
@@ -564,5 +568,5 @@ export async function startStt(langCode: string, cb: SttCallbacks, documentId?: 
     };
   }
 
-  return startWhisperStt(langCode, cb, documentId);
+  return startWhisperStt(langCode, cb, documentId, romanized);
 }

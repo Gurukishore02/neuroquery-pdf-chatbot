@@ -788,7 +788,7 @@ app.delete('/api/chats/:chatId', (req, res) => {
 // ---------------------------------------------------------------------------
 app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
   try {
-    const { audioBase64, mimeType, language, documentId } = req.body ?? {};
+    const { audioBase64, mimeType, language, documentId, romanized } = req.body ?? {};
     if (typeof audioBase64 !== 'string' || !audioBase64) {
       res.status(400).json({ error: 'Audio data is required.' });
       return;
@@ -804,6 +804,7 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
     }
     const safeMime = typeof mimeType === 'string' && mimeType.startsWith('audio/') ? mimeType : 'audio/webm';
     const langCode = typeof language === 'string' ? language.trim().slice(0, 12) : undefined;
+    const isRoman = romanized === true || langCode === 'te-roman' || langCode === 'hi-roman';
     const shortLang = langCode && langCode !== 'auto' ? langCode.split('-')[0].toLowerCase() : undefined;
     const doc = typeof documentId === 'string' ? resolveDocument(req.user!, documentId) : undefined;
     const docCtx = doc ? `${doc.name.replace(/\.pdf$/i, '')}\n${doc.summary || ''}`.trim() : undefined;
@@ -815,6 +816,7 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
           audio,
           mimeType: safeMime,
           language: shortLang ?? 'auto',
+          romanized: isRoman,
           documentContext: docCtx,
         });
         res.json({
@@ -835,7 +837,12 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
     let finalText = result.text;
     let finalLang = result.language;
     if (finalText) {
-      const refined = await insight.refineTranscript({ text: finalText, whisperLanguage: finalLang, documentContext: docCtx });
+      const refined = await insight.refineTranscript({
+        text: finalText,
+        whisperLanguage: finalLang,
+        romanized: isRoman,
+        documentContext: docCtx,
+      });
       if (refined.text !== finalText) {
         console.log(`[transcribe] refined="${refined.text.slice(0, 80)}" lang=${refined.language ?? 'none'}`);
       }
@@ -863,7 +870,8 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
   try {
     const { documentId, question, chatId: rawChatId } = req.body ?? {};
     const useWeb = req.body?.webSearch !== false;
-    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 60) : undefined;
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 160) : undefined;
+    const romanized = req.body?.romanized === true;
     if (typeof question !== 'string' || !question.trim()) {
       res.status(400).json({ error: 'Question is required.' });
       return;
@@ -956,6 +964,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       figures: figureInfo,
       web,
       language,
+      romanized,
     });
 
     const meta = {

@@ -325,6 +325,8 @@ export async function composeAnswer(input: {
   web: WebResult | null;
   /** Optional language instruction, e.g. "Telugu (te-IN)" or "auto". */
   language?: string;
+  /** When true, write non-English Indian-language answers in natural English/Latin letters (Tenglish/Hinglish). */
+  romanized?: boolean;
 }): Promise<RichAnswer> {
   const parts = [`Document: "${input.documentName}" (${input.pageCount} pages)\n\n${input.context}`];
   if (input.figures.length) {
@@ -333,10 +335,13 @@ export async function composeAnswer(input: {
   if (input.web?.summary) {
     parts.push(`Web findings:\n${input.web.summary}\nSources (numbered): ${input.web.sources.map((s, i) => `[${i + 1}] ${s.url}`).join(', ')}`);
   }
+  const romanRule = input.romanized
+    ? ' Write any Telugu, Hindi, Tamil, Kannada, Malayalam, or other Indian-language response naturally in ENGLISH/LATIN LETTERS (Romanized Tenglish / Hinglish / Tanglish, e.g. "**Network core** ante edge networks madhya unde central high-speed backbone..."), NOT native scripts like తెలుగు or हिन्दी. Keep the full natural Telugu/Hindi meaning and tone, and keep English technical terms in English.'
+    : '';
   const langInstruction =
     input.language && input.language !== 'auto'
-      ? `Language rule: Write "answer", "example", "topic", "comparison", "suggestedFollowUps", and "analysis" descriptions in ${input.language}. Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`
-      : 'Language rule: Reply in the same language the user asked their question in. Keep "relevantExcerpt" copied VERBATIM in the document\'s original language (do not translate the quote).';
+      ? `Language rule: Write "answer", "example", "topic", "comparison", "suggestedFollowUps", and "analysis" descriptions in ${input.language}.${romanRule} Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`
+      : `Language rule: Reply in the same language the user asked their question in (if they wrote or spoke in Telugu/Tenglish, respond in Telugu; if Hindi/Hinglish, respond in Hindi; if English, respond in English).${romanRule} Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`;
 
   const data = await groqChain(ANSWER_MODELS, {
     temperature: 0.2,
@@ -574,11 +579,15 @@ export async function transcribeAudio(input: {
 export async function refineTranscript(input: {
   text: string;
   whisperLanguage?: string;
+  romanized?: boolean;
   documentContext?: string;
 }): Promise<{ text: string; language?: string }> {
   const original = input.text.trim();
   if (!original || !hasApiKey()) return { text: original, language: input.whisperLanguage };
   const models = ['openai/gpt-oss-20b', ...ANSWER_MODELS.filter((m) => m !== 'openai/gpt-oss-20b')];
+  const scriptRule = input.romanized
+    ? 'Convert any non-English Indian-language script (like Telugu తెలుగు or Hindi हिन्दी) into natural ROMANIZED ENGLISH/LATIN LETTERS (Tenglish/Hinglish, e.g. "Network core ekkada use chestamu?"), keeping the exact Telugu/Hindi meaning and English technical terms!'
+    : 'Keep the SAME language and script the user spoke (do NOT translate a whole Telugu sentence to English or vice versa).';
   try {
     const data = await groqChain(
       models,
@@ -595,8 +604,8 @@ export async function refineTranscript(input: {
               '(for example, phonetic Telugu spellings of English terms like "నేట్వర్ గేర్" -> "Network Edge", ' +
               '"సేఫ్టీ అండ్ డీ గ్రేడ్ ఎసెన్స్ ప్రొటెక్షన్" -> "Safety and Degradation Protection", ' +
               '"వాటర్ కన్వర్జేషన్" -> "water conservation"). ' +
-              'Rules: Keep the SAME language and intent the user spoke (do NOT translate a whole Telugu sentence to English or vice versa). ' +
-              'Do NOT add questions, explanations, or facts not spoken. If the transcript is already clean, return it unchanged. ' +
+              `Rules: ${scriptRule} ` +
+              'Do NOT add questions, explanations, or facts not spoken. Remove stray brackets like [ or ]. ' +
               'Reply with JSON only: {"text": string, "language": string (English name like "English", "Telugu", "Hindi", "Tamil", "Spanish", etc.)}.',
           },
           {

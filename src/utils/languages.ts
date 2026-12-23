@@ -14,6 +14,18 @@ export const VOICE_LANGUAGES: VoiceLanguage[] = [
   { code: 'auto', label: 'Auto-detect', nativeLabel: 'Auto', promptName: '' },
   { code: 'en-IN', label: 'English (India)', nativeLabel: 'English (IN)', promptName: 'English' },
   { code: 'en-US', label: 'English (US)', nativeLabel: 'English (US)', promptName: 'English' },
+  {
+    code: 'te-roman',
+    label: 'Tenglish',
+    nativeLabel: 'Telugu in English',
+    promptName: 'Tenglish (Telugu language written in natural English/Latin letters, e.g. "Network core ante...")',
+  },
+  {
+    code: 'hi-roman',
+    label: 'Hinglish',
+    nativeLabel: 'Hindi in English',
+    promptName: 'Hinglish (Hindi language written in natural English/Latin letters)',
+  },
   { code: 'te-IN', label: 'Telugu', nativeLabel: 'తెలుగు', promptName: 'Telugu (తెలుగు)', script: /[\u0C00-\u0C7F]/ },
   { code: 'hi-IN', label: 'Hindi', nativeLabel: 'हिन्दी', promptName: 'Hindi (हिन्दी)', script: /[\u0900-\u097F]/ },
   { code: 'ta-IN', label: 'Tamil', nativeLabel: 'தமிழ்', promptName: 'Tamil (தமிழ்)', script: /[\u0B80-\u0BFF]/ },
@@ -63,6 +75,9 @@ export function detectScriptLang(text: string): string | undefined {
 
 /** Detects a BCP-47 locale from Unicode script runs inside text (used when voice language is "auto"). */
 export function detectSpeechLang(text: string, preferred: string): string {
-  if (preferred && preferred !== 'auto') return preferred;
-  return detectScriptLang(text) ?? 'en-US';
+  if (preferred && preferred !== 'auto') {
+    if (preferred === 'te-roman' || preferred === 'hi-roman') return 'en-IN';
+    return preferred;
+  }
+  return detectScriptLang(text) ?? 'en-IN';
 }

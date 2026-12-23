@@ -24,7 +24,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, WebFindings } from '../types.ts';
-import { getVoiceLang, getWebSearch, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
+import { getRomanized, getVoiceLang, getWebSearch, setRomanized, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
 import { findVoiceLanguage, VOICE_LANGUAGES } from '../utils/languages.ts';
 import { speakText, startStt, stopSpeaking, type SttController } from '../utils/voice.ts';
 import { MarkdownView } from './MarkdownView.tsx';
@@ -62,6 +62,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [input, setInput] = useState('');
   const [webOn, setWebOn] = useState(getWebSearch);
   const [voiceLang, setVoiceLangState] = useState(getVoiceLang);
+  const [romanized, setRomanizedState] = useState(getRomanized);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'speaking'>('idle');
   const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
   const [micLevel, setMicLevel] = useState(0);
@@ -78,6 +79,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const detectedLangRef = useRef<string | undefined>(undefined);
   const voiceModeRef = useRef(false);
   const voiceLangRef = useRef(voiceLang);
+  const romanizedRef = useRef(romanized);
   const wasAskingRef = useRef(false);
   const lastSpokenIdRef = useRef<string | null>(null);
   const onAskRef = useRef(onAsk);
@@ -89,6 +91,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   useEffect(() => {
     voiceLangRef.current = voiceLang;
   }, [voiceLang]);
+  useEffect(() => {
+    romanizedRef.current = romanized;
+  }, [romanized]);
   useEffect(() => {
     onAskRef.current = onAsk;
   }, [onAsk]);
@@ -121,6 +126,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     setVoiceNotice(null);
   };
 
+  const toggleRomanized = () => {
+    setRomanizedState((prev) => {
+      const next = !prev;
+      setRomanized(next);
+      return next;
+    });
+  };
+
   const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string) => {
     if (speakingMsgId === m.id && !loopAfter) {
       stopSpeaking();
@@ -132,7 +145,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     sttRef.current = null;
     setVoiceNotice(null);
     const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
-    const preferred = langOverride || voiceLangRef.current;
+    const preferred = romanizedRef.current && !/[\u0900-\u0DFF]/.test(fullText) ? 'en-IN' : langOverride || voiceLangRef.current;
     const { lang, matchedVoice } = speakText(fullText, preferred, {
       onStart: () => {
         setSpeakingMsgId(m.id);
@@ -227,7 +240,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             setVoiceState((s) => (s === 'speaking' ? s : 'idle'));
           },
         },
-        docRef.current?.id
+        docRef.current?.id,
+        romanizedRef.current
       );
       if (!startingRef.current) {
         // User stopped/cancelled while waiting for mic permission.
@@ -468,6 +482,24 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 ))}
               </select>
             </label>
+
+            <button
+              type="button"
+              onClick={toggleRomanized}
+              aria-pressed={romanized}
+              title={
+                romanized
+                  ? 'English letters ON (Tenglish / Hinglish): Telugu/Hindi speech & answers appear in English letters with original meaning'
+                  : 'English letters OFF: speech & answers use native script (e.g. తెలుగు / हिन्दी)'
+              }
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+                romanized
+                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <span>{romanized ? 'Tenglish (abc)' : 'Native script'}</span>
+            </button>
 
             {detectedLangLabel && voiceLang === 'auto' && (
               <span className="badge border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300" title="Language detected from your last voice input">

@@ -45,11 +45,22 @@ export interface GeminiTranscribeResult {
   model: string;
 }
 
+/** Strips stray bracket/markdown artifacts like "] Network core..." that STT models occasionally emit. */
+function cleanTranscriptText(raw: string): string {
+  return raw
+    .replace(/^[\s\]\[{}<>|•*`]+/, '')
+    .replace(/[\s\[\]{}<>|`]+$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 export async function transcribeWithGemini(input: {
   audio: Buffer;
   mimeType: string;
   /** Optional explicit BCP-47/ISO language hint (e.g. "en", "te", "hi"). Omit / "auto" for auto-detect. */
   language?: string;
+  /** When true, write Telugu/Hindi/Indian-language speech in English/Latin letters (Tenglish/Hinglish). */
+  romanized?: boolean;
   /** Optional open document title/summary so technical terms are spelled accurately. */
   documentContext?: string;
 }): Promise<GeminiTranscribeResult> {
@@ -63,6 +74,10 @@ export async function transcribeWithGemini(input: {
       ? `The user selected language hint "${input.language}". Still follow the actual spoken language if they clearly spoke another language.`
       : 'Auto-detect the exact spoken language (English, Telugu, Hindi, Tamil, Kannada, Malayalam, Bengali, Marathi, Gujarati, Punjabi, Urdu, Spanish, French, German, Portuguese, Arabic, Japanese, Chinese, or mixed code-switched speech like Telugu+English / Hindi+English).';
 
+  const scriptRule = input.romanized
+    ? '- SCRIPT RULE (VERY IMPORTANT): Write non-English Indian-language speech (Telugu, Hindi, Tamil, Kannada, Malayalam, etc.) in NATURAL ROMANIZED ENGLISH/LATIN LETTERS (Tenglish / Hinglish / Tanglish) — do NOT use native scripts like తెలుగు or हिन्दी! Keep the exact spoken Telugu/Hindi meaning and grammar, just written in English letters (for example: "Network core ekkada use chestamu?", "ee document lo solar capacity entha?", "Safety and degradation protection gurinchi explain chey"). If the speaker spoke pure English, write pure English.'
+    : '- Keep code-mixed technical English terms spelled in English inside Indian-language questions when appropriate (e.g. "Network Edge గురించి చెప్పు").';
+
   const prompt = [
     'You are an accurate multilingual speech-to-text transcriber for a document Q&A assistant.',
     langHint,
@@ -71,8 +86,9 @@ export async function transcribeWithGemini(input: {
       : '',
     'Rules:',
     '- Transcribe ONLY what the speaker actually said, accurately and cleanly.',
-    '- Keep code-mixed technical English terms spelled in English inside Indian-language questions when appropriate (e.g. "Network Edge గురించి చెప్పు", "Safety and Degradation Protection గురించి explain చెయ్").',
+    scriptRule,
     '- If the user spoke pure English, transcribe in English.',
+    '- Do NOT include brackets like [ or ] or timestamps or speaker labels.',
     '- If the audio is silent, static, or unintelligible noise, return {"text":"","language":"","hasSpeech":false}.',
     '- Never hallucinate unrelated phrases like "Thank you", "you", or random languages (Norwegian, Korean, etc.) on silence or background noise.',
     '- Reply with ONE JSON object only: {"text": string, "language": string (English name like "English", "Telugu", "Hindi", "Tamil", "Spanish"), "hasSpeech": boolean}.',
@@ -128,7 +144,7 @@ export async function transcribeWithGemini(input: {
     }
 
     const hasSpeech = parsed.hasSpeech !== false;
-    const rawText = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+    const rawText = typeof parsed.text === 'string' ? cleanTranscriptText(parsed.text) : '';
     const text = hasSpeech && /[\p{L}\p{N}]/u.test(rawText) ? rawText : '';
     const language = typeof parsed.language === 'string' && parsed.language.trim() ? parsed.language.trim() : undefined;
 
