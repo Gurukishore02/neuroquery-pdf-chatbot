@@ -946,7 +946,7 @@ app.post('/api/audio/speak', voiceLimiter, async (req, res) => {
       res.status(400).json({ error: 'Text is required.' });
       return;
     }
-    const { wav } = await gemini.synthesizeWithGemini({
+    const { wav, voice: usedVoice, model: usedModel } = await gemini.synthesizeWithGemini({
       text,
       voice: typeof voice === 'string' ? voice : undefined,
       romanized: romanized === true,
@@ -954,6 +954,8 @@ app.post('/api/audio/speak', voiceLimiter, async (req, res) => {
       explain: explain === true,
     });
     res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('X-TTS-Voice', usedVoice);
+    res.setHeader('X-TTS-Model', usedModel);
     res.setHeader('Cache-Control', 'no-store');
     res.send(wav);
   } catch (err: any) {

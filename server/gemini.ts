@@ -14,7 +14,34 @@ export const GEMINI_STT_MODELS = (process.env.GEMINI_STT_MODEL || 'gemini-3.5-fl
   .map((m) => m.trim())
   .filter(Boolean);
 
-export const GEMINI_TTS_MODEL = (process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim();
+export const GEMINI_TTS_MODELS = (
+  process.env.GEMINI_TTS_MODEL ||
+  'gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview,gemini-2.5-flash-preview-tts'
+)
+  .split(',')
+  .map((m) => m.trim())
+  .filter(Boolean);
+
+// Small in-memory LRU cache so re-testing voices or re-listening saves TTS quota & plays instantly.
+const TTS_CACHE_MAX = 24;
+const ttsCache = new Map<string, { wav: Buffer; voice: string; spokenText: string; model: string }>();
+
+function ttsCacheGet(key: string) {
+  const hit = ttsCache.get(key);
+  if (!hit) return undefined;
+  ttsCache.delete(key);
+  ttsCache.set(key, hit);
+  return hit;
+}
+
+function ttsCacheSet(key: string, val: { wav: Buffer; voice: string; spokenText: string; model: string }) {
+  if (ttsCache.has(key)) ttsCache.delete(key);
+  else if (ttsCache.size >= TTS_CACHE_MAX) {
+    const oldest = ttsCache.keys().next().value;
+    if (oldest !== undefined) ttsCache.delete(oldest);
+  }
+  ttsCache.set(key, val);
+}
 
 export const GEMINI_VOICES = [
   'Kore',
@@ -274,7 +301,7 @@ export async function synthesizeWithGemini(input: {
   language?: string;
   /** When true, rewrite the answer into a clear spoken explanation in `language` first. */
   explain?: boolean;
-}): Promise<{ wav: Buffer; voice: string; spokenText: string }> {
+}): Promise<{ wav: Buffer; voice: string; spokenText: string; model: string }> {
   if (!hasGeminiKey()) {
     throw new HttpError(503, 'GEMINI_API_KEY is not configured.', 'NO_API_KEY');
   }
@@ -282,10 +309,17 @@ export async function synthesizeWithGemini(input: {
   if (!baseText) {
     throw new HttpError(400, 'No readable text provided.');
   }
+  const voice = GEMINI_VOICES.includes(input.voice as any) ? input.voice! : 'Kore';
+  const cacheKey = `${voice}|${input.romanized ? '1' : '0'}|${input.explain ? '1' : '0'}|${input.language || 'auto'}|${baseText}`;
+  const cached = ttsCacheGet(cacheKey);
+  if (cached) {
+    console.log(`[tts:gemini:cache] model=${cached.model} voice=${cached.voice} chars=${cached.spokenText.length} bytes=${cached.wav.length}`);
+    return cached;
+  }
+
   const cleanText = input.explain && input.language && input.language !== 'auto'
     ? await buildSpokenExplanation(baseText, input.language, input.romanized)
     : baseText;
-  const voice = GEMINI_VOICES.includes(input.voice as any) ? input.voice! : 'Kore';
   const styleHint = input.romanized
     ? 'Read this naturally in a warm, clear Indian-accented voice (it may contain Telugu/Hindi words written in English letters, like Tenglish/Hinglish):'
     : 'Read this naturally in a warm, clear voice:';
@@ -296,58 +330,72 @@ export async function synthesizeWithGemini(input: {
     return err;
   };
 
-  let res: Response;
-  try {
-    res = await fetch(
-      `${GEMINI_BASE}/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: `${styleHint}\n${cleanText}` }] }],
-          generationConfig: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: voice },
+  let lastErr: (HttpError & { spokenText?: string }) | null = null;
+  for (const model of GEMINI_TTS_MODELS) {
+    let res: Response;
+    try {
+      res = await fetch(
+        `${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `${styleHint}\n${cleanText}` }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: voice },
+                },
               },
             },
-          },
-        }),
-        // Keep timeout snappy (14 s) so browser voice takes over quickly if preview TTS stalls.
-        signal: AbortSignal.timeout(14_000),
-      }
-    );
-  } catch {
-    throw makeFallbackErr(503, 'Gemini voice timed out; using browser voice.', 'TTS_TIMEOUT');
-  }
-
-  const data: any = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg = data?.error?.message || `Gemini TTS failed (${res.status}).`;
-    if (res.status === 401 || res.status === 403) {
-      throw makeFallbackErr(
-        502,
-        `Gemini rejected the API key (${String(msg).slice(0, 180)}). Check GEMINI_API_KEY.`,
-        'BAD_API_KEY'
+          }),
+          // Keep timeout snappy (12 s per model) so we fall through to the next TTS model fast.
+          signal: AbortSignal.timeout(12_000),
+        }
       );
+    } catch {
+      lastErr = makeFallbackErr(503, `Gemini voice timed out on ${model}.`, 'TTS_TIMEOUT');
+      continue;
     }
-    throw makeFallbackErr(
-      res.status === 429 ? 429 : 502,
-      res.status === 429 ? 'Gemini voice quota reached; using browser voice.' : msg,
-      res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
-    );
+
+    const data: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data?.error?.message || `Gemini TTS failed (${res.status}).`;
+      if (res.status === 401 || res.status === 403) {
+        throw makeFallbackErr(
+          502,
+          `Gemini rejected the API key (${String(msg).slice(0, 180)}). Check GEMINI_API_KEY.`,
+          'BAD_API_KEY'
+        );
+      }
+      lastErr = makeFallbackErr(
+        res.status === 429 ? 429 : 502,
+        res.status === 429 ? 'Gemini voice quota reached; using browser voice.' : msg,
+        res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
+      );
+      if (res.status === 429 || res.status === 404 || res.status >= 500) {
+        console.warn(`[tts:gemini] model=${model} voice=${voice} status=${res.status} — trying next TTS model`);
+        continue;
+      }
+      break;
+    }
+
+    const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    if (!inline?.data) {
+      lastErr = makeFallbackErr(502, 'Gemini TTS returned no audio data.', 'AI_ERROR');
+      continue;
+    }
+    const raw = Buffer.from(inline.data, 'base64');
+    const mime = String(inline.mimeType || '');
+    const rateMatch = mime.match(/rate=(\d+)/i);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+    const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, sampleRate);
+    console.log(`[tts:gemini] model=${model} voice=${voice} chars=${cleanText.length} bytes=${wav.length} rate=${sampleRate}`);
+    const out = { wav, voice, spokenText: cleanText, model };
+    ttsCacheSet(cacheKey, out);
+    return out;
   }
 
-  const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-  if (!inline?.data) {
-    throw makeFallbackErr(502, 'Gemini TTS returned no audio data.', 'AI_ERROR');
-  }
-  const raw = Buffer.from(inline.data, 'base64');
-  const mime = String(inline.mimeType || '');
-  const rateMatch = mime.match(/rate=(\d+)/i);
-  const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
-  const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, sampleRate);
-  console.log(`[tts:gemini] model=${GEMINI_TTS_MODEL} voice=${voice} chars=${cleanText.length} bytes=${wav.length} rate=${sampleRate}`);
-  return { wav, voice, spokenText: cleanText };
+  throw lastErr ?? makeFallbackErr(503, 'All Gemini TTS models failed; using browser voice.', 'AI_ERROR');
 }

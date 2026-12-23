@@ -172,13 +172,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       return;
     }
     setVoiceNotice(null);
-    const sample = romanizedRef.current
-      ? 'Namaskaram! Nenu mee NeuroQuery assistant. Ee voice bagundha?'
-      : 'Hello! I am your NeuroQuery voice assistant.';
-    speakText(sample, romanizedRef.current ? 'en-IN' : voiceLangRef.current, {
+    const chosenCode = voiceLangRef.current;
+    const isTeluguOrTenglish = chosenCode === 'te-roman' || chosenCode === 'te-IN';
+    const sample = isTeluguOrTenglish && romanizedRef.current
+      ? `Namaskaram! Nenu ${ttsVoiceRef.current === 'browser' ? 'browser' : ttsVoiceRef.current} voice. Ee voice bagundha?`
+      : `Hello! This is the ${ttsVoiceRef.current === 'browser' ? 'browser' : ttsVoiceRef.current} voice for NeuroQuery.`;
+    const previewRoman = isTeluguOrTenglish && romanizedRef.current;
+    speakText(sample, previewRoman ? 'en-IN' : chosenCode, {
       voice: ttsVoiceRef.current,
       rate: ttsRateRef.current,
-      romanized: romanizedRef.current,
+      romanized: previewRoman,
       onLoading: () => setVoiceState('loading-tts'),
       onStart: () => setVoiceState('speaking'),
       onEnd: () => setVoiceState('idle'),
