@@ -36,7 +36,27 @@ export const TTS_RATES = [0.85, 1, 1.25, 1.5] as const;
 let speechSession = 0;
 let activeAudio: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
+let activeBufferSource: AudioBufferSourceNode | null = null;
 let activeTtsAbort: AbortController | null = null;
+let sharedAudioCtx: AudioContext | null = null;
+
+/** Call inside a user click gesture so async Gemini WAV audio is never blocked by autoplay policies. */
+export function unlockAudio(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
 
 export function hasTts(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
@@ -107,6 +127,16 @@ export function stopSpeaking() {
   if (activeTtsAbort) {
     activeTtsAbort.abort();
     activeTtsAbort = null;
+  }
+  if (activeBufferSource) {
+    try {
+      activeBufferSource.onended = null;
+      activeBufferSource.stop();
+      activeBufferSource.disconnect();
+    } catch {
+      /* ignore */
+    }
+    activeBufferSource = null;
   }
   if (activeAudio) {
     try {
@@ -213,45 +243,76 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
 
   const controller = new AbortController();
   activeTtsAbort = controller;
+  // Unlock shared AudioContext immediately within the current user gesture.
+  const ctx = unlockAudio();
   opts.onLoading?.();
+
+  const playWithHtmlAudio = (blob: Blob) => {
+    const url = URL.createObjectURL(blob);
+    activeAudioUrl = url;
+    const audio = new Audio(url);
+    audio.volume = 1;
+    audio.playbackRate = rate;
+    activeAudio = audio;
+    let done = false;
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      if (activeAudio === audio) activeAudio = null;
+      if (activeAudioUrl === url) {
+        URL.revokeObjectURL(url);
+        activeAudioUrl = null;
+      }
+      if (session === speechSession) opts.onEnd?.();
+    };
+    audio.onplay = () => {
+      if (session === speechSession) opts.onStart?.();
+    };
+    audio.onended = cleanup;
+    audio.onerror = () => {
+      if (done || session !== speechSession) return;
+      done = true;
+      opts.onError?.('Could not decode audio in browser — using browser voice.');
+      speakWithBrowser(text, preferredLang, rate, session, opts);
+    };
+    audio.play().catch((err: any) => {
+      if (done || session !== speechSession) return;
+      done = true;
+      opts.onError?.(`Audio playback blocked (${err?.name || 'autoplay'}). Click Listen to play.`);
+      opts.onEnd?.();
+    });
+  };
 
   api
     .synthesizeSpeech(text, voice, opts.romanized, controller.signal)
-    .then((blob) => {
+    .then(async (blob) => {
       if (session !== speechSession) return;
       activeTtsAbort = null;
-      const url = URL.createObjectURL(blob);
-      activeAudioUrl = url;
-      const audio = new Audio(url);
-      audio.playbackRate = rate;
-      activeAudio = audio;
-      let done = false;
-      const cleanup = () => {
-        if (done) return;
-        done = true;
-        if (activeAudio === audio) activeAudio = null;
-        if (activeAudioUrl === url) {
-          URL.revokeObjectURL(url);
-          activeAudioUrl = null;
+      if (ctx) {
+        try {
+          if (ctx.state === 'suspended') await ctx.resume();
+          const arrayBuf = await blob.arrayBuffer();
+          if (session !== speechSession) return;
+          const decoded = await ctx.decodeAudioData(arrayBuf);
+          if (session !== speechSession) return;
+          const src = ctx.createBufferSource();
+          src.buffer = decoded;
+          src.playbackRate.value = rate;
+          src.connect(ctx.destination);
+          activeBufferSource = src;
+          src.onended = () => {
+            if (activeBufferSource === src) activeBufferSource = null;
+            if (session === speechSession) opts.onEnd?.();
+          };
+          opts.onStart?.();
+          src.start(0);
+          return;
+        } catch {
+          // Fall back to HTMLAudioElement if WebAudio decode fails.
+          if (session !== speechSession) return;
         }
-        if (session === speechSession) opts.onEnd?.();
-      };
-      audio.onplay = () => {
-        if (session === speechSession) opts.onStart?.();
-      };
-      audio.onended = cleanup;
-      audio.onerror = () => {
-        if (done) return;
-        done = true;
-        if (session !== speechSession) return;
-        speakWithBrowser(text, preferredLang, rate, session, opts);
-      };
-      audio.play().catch(() => {
-        if (done || session !== speechSession) return;
-        done = true;
-        opts.onError?.('Browser blocked autoplay — click Listen to play audio.');
-        opts.onEnd?.();
-      });
+      }
+      playWithHtmlAudio(blob);
     })
     .catch((err: any) => {
       if (err?.name === 'AbortError' || session !== speechSession) return;
@@ -259,7 +320,7 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
       opts.onError?.(
         err?.code === 'RATE_LIMIT' || err?.code === 'NO_API_KEY'
           ? 'Using browser voice (Gemini TTS limit/key unavailable).'
-          : 'Gemini voice unavailable — using browser voice.'
+          : `Gemini voice unavailable (${err?.message || 'error'}) — using browser voice.`
       );
       speakWithBrowser(text, preferredLang, rate, session, opts);
     });

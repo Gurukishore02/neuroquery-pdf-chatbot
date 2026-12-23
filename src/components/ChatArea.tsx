@@ -15,6 +15,7 @@ import {
   Lightbulb,
   Loader2,
   Mic,
+  Play,
   RotateCcw,
   Scale,
   Sparkles,
@@ -26,7 +27,7 @@ import {
 import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, WebFindings } from '../types.ts';
 import { getRomanized, getTtsRate, getTtsVoice, getVoiceLang, getWebSearch, setRomanized, setTtsRate, setTtsVoice, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
 import { findVoiceLanguage, VOICE_LANGUAGES } from '../utils/languages.ts';
-import { speakText, startStt, stopSpeaking, TTS_RATES, TTS_VOICES, type SttController } from '../utils/voice.ts';
+import { speakText, startStt, stopSpeaking, TTS_RATES, TTS_VOICES, unlockAudio, type SttController } from '../utils/voice.ts';
 import { MarkdownView } from './MarkdownView.tsx';
 import { AccuracyPanel } from './AccuracyPanel.tsx';
 import { displayName, safeHttpUrl } from '../utils/formatters.ts';
@@ -155,6 +156,29 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const changeTtsRate = (r: number) => {
     setTtsRateState(r);
     setTtsRate(r);
+  };
+
+  const previewTtsVoice = () => {
+    unlockAudio();
+    if (voiceState === 'speaking' || voiceState === 'loading-tts') {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      setVoiceState('idle');
+      return;
+    }
+    setVoiceNotice(null);
+    const sample = romanizedRef.current
+      ? 'Namaskaram! Nenu mee NeuroQuery assistant. Ee voice bagundha?'
+      : 'Hello! I am your NeuroQuery voice assistant.';
+    speakText(sample, romanizedRef.current ? 'en-IN' : voiceLangRef.current, {
+      voice: ttsVoiceRef.current,
+      rate: ttsRateRef.current,
+      romanized: romanizedRef.current,
+      onLoading: () => setVoiceState('loading-tts'),
+      onStart: () => setVoiceState('speaking'),
+      onEnd: () => setVoiceState('idle'),
+      onError: (msg) => setVoiceNotice(msg),
+    });
   };
 
   const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string) => {
@@ -293,6 +317,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const toggleMic = () => {
+    unlockAudio();
     if (voiceState === 'listening') {
       sttRef.current?.stop();
       return;
@@ -309,6 +334,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const toggleVoiceMode = () => {
+    unlockAudio();
     if (voiceMode) {
       setVoiceMode(false);
       stopAllVoice();
@@ -560,6 +586,23 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 </optgroup>
               </select>
             </label>
+
+            <button
+              type="button"
+              onClick={previewTtsVoice}
+              title={voiceState === 'speaking' || voiceState === 'loading-tts' ? 'Stop preview' : `Preview ${ttsVoice === 'browser' ? 'browser' : ttsVoice} voice`}
+              aria-label="Preview voice"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-xs font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              {voiceState === 'loading-tts' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : voiceState === 'speaking' ? (
+                <Square className="h-2.5 w-2.5 fill-current" />
+              ) : (
+                <Play className="h-3 w-3 fill-current" />
+              )}
+              <span>Test</span>
+            </button>
 
             <select
               value={String(ttsRate)}
