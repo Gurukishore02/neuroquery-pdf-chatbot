@@ -33,9 +33,18 @@ export const MODELS = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite,gemini
 /** Max characters of PDF text sent per request, to stay responsive and inside free-tier limits. */
 const CONTEXT_CHAR_BUDGET = Number(process.env.CONTEXT_CHAR_BUDGET) || 24000;
 
+export function getGeminiApiKey(): string {
+  return (process.env.GEMINI_API_KEY || '')
+    .trim()
+    .replace(/^GEMINI_API_KEY=/i, '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+}
+
 export function hasApiKey(): boolean {
-  const key = process.env.GEMINI_API_KEY;
-  return Boolean(key && key.trim() && !key.includes('your_gemini_api_key'));
+  const key = getGeminiApiKey();
+  return Boolean(key && !key.includes('your_gemini_api_key'));
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +204,7 @@ async function callGeminiOnce(model: string, messages: ChatMsg[], maxTokens: num
 
   let res: Response;
   try {
-    res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`, {
+    res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -242,7 +251,12 @@ export async function askJson(messages: ChatMsg[], maxTokens = 1200): Promise<an
         lastErr = err;
         const status = err.status ?? 0;
         if (status === 401 || status === 403 || /API_KEY_INVALID/i.test(String(err.message))) {
-          throw new HttpError(502, 'Gemini rejected the API key. Check GEMINI_API_KEY in .env.local.', 'BAD_API_KEY');
+          const detail = String(err.message || '').trim().slice(0, 180);
+          throw new HttpError(
+            502,
+            `Gemini rejected the API key${detail ? ` (${detail})` : ''}. Check GEMINI_API_KEY in your environment variables (no spaces/quotes, and no HTTP referrer restriction).`,
+            'BAD_API_KEY'
+          );
         }
         if (status === 404 || status === 400 && /model|not found/i.test(err.message)) {
           break;

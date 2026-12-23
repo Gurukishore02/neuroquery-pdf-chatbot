@@ -4,7 +4,7 @@
  *   - live web search (Google Search grounding)
  *   - final structured answer (document explanation + example + citations + accuracy analysis)
  */
-import { GEMINI_BASE_URL, HttpError, hasApiKey } from './ai.ts';
+import { GEMINI_BASE_URL, HttpError, getGeminiApiKey, hasApiKey } from './ai.ts';
 
 const chain = (env: string | undefined, fallback: string) =>
   (env || fallback)
@@ -52,7 +52,7 @@ async function geminiChain(
 async function callGemini(model: string, payload: Record<string, unknown>, timeoutMs = 60_000): Promise<any> {
   let res: Response;
   try {
-    res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`, {
+    res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -66,7 +66,11 @@ async function callGemini(model: string, payload: Record<string, unknown>, timeo
 
   const msg = data?.error?.message || `Gemini request failed (${res.status}).`;
   if (res.status === 401 || res.status === 403 || /API_KEY_INVALID/i.test(msg)) {
-    throw new HttpError(502, 'Gemini rejected the API key. Check GEMINI_API_KEY.', 'BAD_API_KEY');
+    throw new HttpError(
+      502,
+      `Gemini rejected the API key (${String(msg).slice(0, 180)}). Check GEMINI_API_KEY in your environment variables (no spaces/quotes, and no HTTP referrer restriction).`,
+      'BAD_API_KEY'
+    );
   }
   const err = new HttpError(
     res.status === 429 ? 429 : 502,

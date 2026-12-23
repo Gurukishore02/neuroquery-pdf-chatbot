@@ -5,7 +5,7 @@
  * code-mixed Indian speech (e.g. Telugu + English / Hindi + English), uses the open document
  * context to spell technical terms right on the first pass, and accurately reports silence.
  */
-import { HttpError } from './ai.ts';
+import { HttpError, getGeminiApiKey } from './ai.ts';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
@@ -28,8 +28,8 @@ export const GEMINI_VOICES = [
 ] as const;
 
 export function hasGeminiKey(): boolean {
-  const key = process.env.GEMINI_API_KEY;
-  return Boolean(key && key.trim() && !key.includes('your_gemini_api_key'));
+  const key = getGeminiApiKey();
+  return Boolean(key && !key.includes('your_gemini_api_key'));
 }
 
 function parseJson(text: string): any {
@@ -112,7 +112,7 @@ export async function transcribeWithGemini(input: {
   for (const model of GEMINI_STT_MODELS) {
     let res: Response;
     try {
-      res = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`, {
+      res = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -137,7 +137,11 @@ export async function transcribeWithGemini(input: {
     if (!res.ok) {
       const msg = data?.error?.message || `Gemini transcription failed (${res.status}).`;
       if (res.status === 401 || res.status === 403) {
-        throw new HttpError(502, 'Gemini rejected the API key. Check GEMINI_API_KEY.', 'BAD_API_KEY');
+        throw new HttpError(
+          502,
+          `Gemini rejected the API key (${String(msg).slice(0, 180)}). Check GEMINI_API_KEY in your environment variables.`,
+          'BAD_API_KEY'
+        );
       }
       lastErr = new HttpError(
         res.status === 429 ? 429 : 502,
@@ -227,7 +231,7 @@ async function buildSpokenExplanation(text: string, targetLanguage?: string, rom
   for (const model of GEMINI_STT_MODELS) {
     try {
       const res = await fetch(
-        `${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`,
+        `${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -293,7 +297,7 @@ export async function synthesizeWithGemini(input: {
   let res: Response;
   try {
     res = await fetch(
-      `${GEMINI_BASE}/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`,
+      `${GEMINI_BASE}/${encodeURIComponent(GEMINI_TTS_MODEL)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -320,7 +324,11 @@ export async function synthesizeWithGemini(input: {
   if (!res.ok) {
     const msg = data?.error?.message || `Gemini TTS failed (${res.status}).`;
     if (res.status === 401 || res.status === 403) {
-      throw makeFallbackErr(502, 'Gemini rejected the API key. Check GEMINI_API_KEY.', 'BAD_API_KEY');
+      throw makeFallbackErr(
+        502,
+        `Gemini rejected the API key (${String(msg).slice(0, 180)}). Check GEMINI_API_KEY.`,
+        'BAD_API_KEY'
+      );
     }
     throw makeFallbackErr(
       res.status === 429 ? 429 : 502,
