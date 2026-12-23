@@ -25,7 +25,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { AnswerFigure, ChatMessage, DocumentInfo, FigureBox, HealthStatus, WebFindings } from '../types.ts';
-import { getRomanized, getTtsRate, getTtsVoice, getVoiceLang, getWebSearch, setRomanized, setTtsRate, setTtsVoice, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
+import { getAutoExplain, getRomanized, getTtsRate, getTtsVoice, getVoiceLang, getWebSearch, setAutoExplain, setRomanized, setTtsRate, setTtsVoice, setVoiceLang, setWebSearch } from '../utils/prefs.ts';
 import { findVoiceLanguage, VOICE_LANGUAGES } from '../utils/languages.ts';
 import { speakText, startStt, stopSpeaking, TTS_RATES, TTS_VOICES, unlockAudio, type SttController } from '../utils/voice.ts';
 import { MarkdownView } from './MarkdownView.tsx';
@@ -66,6 +66,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [romanized, setRomanizedState] = useState(getRomanized);
   const [ttsVoice, setTtsVoiceState] = useState(getTtsVoice);
   const [ttsRate, setTtsRateState] = useState(getTtsRate);
+  const [autoExplain, setAutoExplainState] = useState(getAutoExplain);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing' | 'loading-tts' | 'speaking'>('idle');
   const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
   const [micLevel, setMicLevel] = useState(0);
@@ -85,6 +86,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const romanizedRef = useRef(romanized);
   const ttsVoiceRef = useRef(ttsVoice);
   const ttsRateRef = useRef(ttsRate);
+  const autoExplainRef = useRef(autoExplain);
   const wasAskingRef = useRef(false);
   const lastSpokenIdRef = useRef<string | null>(null);
   const onAskRef = useRef(onAsk);
@@ -105,6 +107,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   useEffect(() => {
     ttsRateRef.current = ttsRate;
   }, [ttsRate]);
+  useEffect(() => {
+    autoExplainRef.current = autoExplain;
+  }, [autoExplain]);
   useEffect(() => {
     onAskRef.current = onAsk;
   }, [onAsk]);
@@ -181,22 +186,41 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     });
   };
 
-  const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string) => {
+  const toggleAutoExplain = () => {
+    unlockAudio();
+    setAutoExplainState((prev) => {
+      const next = !prev;
+      setAutoExplain(next);
+      if (!next && (voiceState === 'speaking' || voiceState === 'loading-tts')) {
+        stopSpeaking();
+        setSpeakingMsgId(null);
+        setVoiceState('idle');
+      }
+      return next;
+    });
+  };
+
+  const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string, explainMode = true) => {
     if (speakingMsgId === m.id && !loopAfter) {
       stopSpeaking();
       setSpeakingMsgId(null);
       setVoiceState('idle');
       return;
     }
+    unlockAudio();
     sttRef.current?.cancel();
     sttRef.current = null;
     setVoiceNotice(null);
     const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
-    const preferred = romanizedRef.current && !/[\u0900-\u0DFF]/.test(fullText) ? 'en-IN' : langOverride || voiceLangRef.current;
+    const chosenCode = langOverride || voiceLangRef.current;
+    const chosenLang = findVoiceLanguage(chosenCode);
+    const preferred = romanizedRef.current && !/[\u0900-\u0DFF]/.test(fullText) && chosenCode === 'auto' ? 'en-IN' : chosenCode;
     const { lang, matchedVoice } = speakText(fullText, preferred, {
       voice: ttsVoiceRef.current,
       rate: ttsRateRef.current,
       romanized: romanizedRef.current,
+      language: chosenLang.promptName || 'auto',
+      explain: explainMode && Boolean(chosenLang.promptName),
       onLoading: () => {
         setSpeakingMsgId(m.id);
         setVoiceState('loading-tts');
@@ -345,16 +369,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     if (!isAsking && !startingRef.current) void beginListening(true);
   };
 
-  // In Voice Mode (STS), automatically read each new assistant answer aloud and loop back to listening.
+  // In Voice Mode (STS) or when Auto-explain is ON, automatically explain each new assistant answer aloud.
   useEffect(() => {
     const justFinished = wasAskingRef.current && !isAsking;
     wasAskingRef.current = isAsking;
-    if (!justFinished || !voiceMode) return;
+    if (!justFinished || (!voiceMode && !autoExplainRef.current)) return;
     const last = messages[messages.length - 1];
     if (last && last.role === 'assistant' && !last.isError && last.id !== lastSpokenIdRef.current) {
       lastSpokenIdRef.current = last.id;
-      speakMessage(last, true, detectedLangRef.current);
-    } else if (last?.isError) {
+      speakMessage(last, voiceMode, detectedLangRef.current, true);
+    } else if (last?.isError && voiceMode) {
       setVoiceMode(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -420,8 +444,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     onCite={onCite}
                     onAsk={onAsk}
                     onRetry={onRetry}
-                    onSpeak={(msg) => speakMessage(msg, false)}
+                    onSpeak={(msg) => speakMessage(msg, false, undefined, true)}
                     isSpeaking={speakingMsgId === m.id}
+                    isLoadingSpeech={speakingMsgId === m.id && voiceState === 'loading-tts'}
                     disabled={isAsking}
                   />
                 )
@@ -623,6 +648,25 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 Detected: {detectedLangLabel}
               </span>
             )}
+
+            <button
+              type="button"
+              onClick={toggleAutoExplain}
+              aria-pressed={autoExplain}
+              title={
+                autoExplain
+                  ? 'Auto-explain ON: every answer is automatically explained aloud in your selected language (click to turn off)'
+                  : 'Auto-explain OFF: click Explain on any answer to hear it aloud, or turn this ON for automatic explanations'
+              }
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+                autoExplain
+                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+              }`}
+            >
+              {autoExplain ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5 text-zinc-400" />}
+              <span>Auto-explain {autoExplain ? 'on' : 'off'}</span>
+            </button>
 
             <button
               type="button"
@@ -854,6 +898,7 @@ function AssistantMessage({
   onRetry,
   onSpeak,
   isSpeaking,
+  isLoadingSpeech,
   disabled,
 }: {
   message: ChatMessage;
@@ -862,6 +907,7 @@ function AssistantMessage({
   onRetry: (m: ChatMessage) => void;
   onSpeak: (m: ChatMessage) => void;
   isSpeaking: boolean;
+  isLoadingSpeech: boolean;
   disabled: boolean;
 }) {
   const [copied, setCopied] = useState(false);
@@ -949,19 +995,25 @@ function AssistantMessage({
               <FileText className="h-3 w-3" /> Page {pg}
             </button>
           ))}
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex items-center gap-1.5">
             <button
               onClick={() => onSpeak(m)}
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs transition ${
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
                 isSpeaking
-                  ? 'bg-zinc-100 font-medium text-zinc-900 opacity-100 dark:bg-zinc-800 dark:text-zinc-100'
-                  : 'text-zinc-400 opacity-100 hover:text-zinc-700 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 dark:hover:text-zinc-200'
+                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
               }`}
-              aria-label={isSpeaking ? 'Stop reading aloud' : 'Listen to answer'}
-              title={isSpeaking ? 'Stop reading' : 'Read answer aloud'}
+              aria-label={isSpeaking ? 'Stop voice explanation' : 'Explain this answer aloud'}
+              title={isSpeaking ? 'Stop voice explanation' : 'Explain this answer aloud in your selected language'}
             >
-              {isSpeaking ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-              {isSpeaking ? 'Stop' : 'Listen'}
+              {isLoadingSpeech ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : isSpeaking ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+              {isLoadingSpeech ? 'Loading…' : isSpeaking ? 'Stop' : 'Explain'}
             </button>
             <button
               onClick={copy}

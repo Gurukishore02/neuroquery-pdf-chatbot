@@ -109,19 +109,35 @@ export const api = {
       send('POST', { audioBase64, mimeType, language, documentId, romanized: romanized ?? getRomanized() })
     ),
 
-  // Voice: Natural Text-to-Speech (Gemini Native TTS WAV audio)
-  synthesizeSpeech: async (text: string, voice: string, romanized?: boolean, signal?: AbortSignal): Promise<Blob> => {
+  // Voice: Natural Text-to-Speech / Spoken Explanation (Gemini Native TTS WAV audio)
+  synthesizeSpeech: async (
+    text: string,
+    voice: string,
+    romanized?: boolean,
+    signal?: AbortSignal,
+    opts?: { language?: string; explain?: boolean }
+  ): Promise<Blob> => {
     const res = await fetch(apiUrl('/api/audio/speak'), {
       method: 'POST',
       credentials: API_BASE ? 'include' : 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voice, romanized: romanized ?? getRomanized() }),
+      body: JSON.stringify({
+        text,
+        voice,
+        romanized: romanized ?? getRomanized(),
+        language: opts?.language,
+        explain: opts?.explain === true,
+      }),
       signal,
     });
     if (!res.ok) {
       const data = await res.json().catch(() => null);
       if (res.status === 401 && data?.code === 'UNAUTHENTICATED') window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
-      throw new ApiError(data?.error || `TTS request failed (${res.status}).`, res.status, data?.code);
+      const err = new ApiError(data?.error || `TTS request failed (${res.status}).`, res.status, data?.code) as ApiError & {
+        spokenText?: string;
+      };
+      if (typeof data?.spokenText === 'string' && data.spokenText) err.spokenText = data.spokenText;
+      throw err;
     }
     return res.blob();
   },

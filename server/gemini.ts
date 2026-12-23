@@ -215,22 +215,81 @@ function pcmToWav(pcm: Buffer, sampleRate = 24000): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
+/**
+ * Rewrites/explains a generated answer as a concise, natural spoken script in the user's chosen
+ * language (English, Telugu, Tenglish, Hindi, Tamil, etc.) before sending it to Gemini TTS.
+ */
+async function buildSpokenExplanation(text: string, targetLanguage?: string, romanized?: boolean): Promise<string> {
+  const clean = stripMarkdownForTts(text).slice(0, 1800);
+  if (!clean || !targetLanguage || targetLanguage === 'auto') return clean;
+  const romanNote = romanized
+    ? ' Write any Indian-language explanation (Telugu, Hindi, Tamil, etc.) in natural English/Latin letters (Tenglish/Hinglish), keeping technical terms in English.'
+    : '';
+  for (const model of GEMINI_STT_MODELS) {
+    try {
+      const res = await fetch(
+        `${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY!)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text:
+                      `Explain the following document answer simply and clearly for a listener in 2-3 SHORT natural spoken sentences (under 320 characters total) in ${targetLanguage}.${romanNote} ` +
+                      'Output ONLY the spoken explanation text (no headings, no bullets, no markdown, no extra intro).\n\n' +
+                      clean,
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.2, maxOutputTokens: 180 },
+          }),
+          signal: AbortSignal.timeout(10_000),
+        }
+      );
+      if (!res.ok) continue;
+      const data: any = await res.json().catch(() => ({}));
+      const out = stripMarkdownForTts(String(data?.candidates?.[0]?.content?.parts?.[0]?.text || ''));
+      if (out) return out.slice(0, 1800);
+    } catch {
+      /* fall through to original text */
+    }
+  }
+  return clean;
+}
+
 export async function synthesizeWithGemini(input: {
   text: string;
   voice?: string;
   romanized?: boolean;
-}): Promise<{ wav: Buffer; voice: string }> {
+  /** Target explanation language (e.g. "English", "Telugu (తెలుగు)", "Tenglish..."). */
+  language?: string;
+  /** When true, rewrite the answer into a clear spoken explanation in `language` first. */
+  explain?: boolean;
+}): Promise<{ wav: Buffer; voice: string; spokenText: string }> {
   if (!hasGeminiKey()) {
     throw new HttpError(503, 'GEMINI_API_KEY is not configured.', 'NO_API_KEY');
   }
-  const cleanText = stripMarkdownForTts(input.text).slice(0, 1800);
-  if (!cleanText) {
+  const baseText = stripMarkdownForTts(input.text).slice(0, 1800);
+  if (!baseText) {
     throw new HttpError(400, 'No readable text provided.');
   }
+  const cleanText = input.explain && input.language && input.language !== 'auto'
+    ? await buildSpokenExplanation(baseText, input.language, input.romanized)
+    : baseText;
   const voice = GEMINI_VOICES.includes(input.voice as any) ? input.voice! : 'Kore';
   const styleHint = input.romanized
     ? 'Read this naturally in a warm, clear Indian-accented voice (it may contain Telugu/Hindi words written in English letters, like Tenglish/Hinglish):'
     : 'Read this naturally in a warm, clear voice:';
+
+  const makeFallbackErr = (status: number, message: string, code: string) => {
+    const err = new HttpError(status, message, code) as HttpError & { spokenText?: string };
+    err.spokenText = cleanText;
+    return err;
+  };
 
   let res: Response;
   try {
@@ -250,29 +309,30 @@ export async function synthesizeWithGemini(input: {
             },
           },
         }),
-        signal: AbortSignal.timeout(30_000),
+        // Keep timeout snappy (14 s) so browser voice takes over quickly if preview TTS stalls.
+        signal: AbortSignal.timeout(14_000),
       }
     );
   } catch {
-    throw new HttpError(502, 'Could not reach Gemini TTS service.', 'NETWORK');
+    throw makeFallbackErr(503, 'Gemini voice timed out; using browser voice.', 'TTS_TIMEOUT');
   }
 
   const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = data?.error?.message || `Gemini TTS failed (${res.status}).`;
     if (res.status === 401 || res.status === 403) {
-      throw new HttpError(502, 'Gemini rejected the API key. Check GEMINI_API_KEY.', 'BAD_API_KEY');
+      throw makeFallbackErr(502, 'Gemini rejected the API key. Check GEMINI_API_KEY.', 'BAD_API_KEY');
     }
-    throw new HttpError(
+    throw makeFallbackErr(
       res.status === 429 ? 429 : 502,
-      res.status === 429 ? 'Gemini voice quota reached; falling back to browser voice.' : msg,
+      res.status === 429 ? 'Gemini voice quota reached; using browser voice.' : msg,
       res.status === 429 ? 'RATE_LIMIT' : 'AI_ERROR'
     );
   }
 
   const inline = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
   if (!inline?.data) {
-    throw new HttpError(502, 'Gemini TTS returned no audio data.', 'AI_ERROR');
+    throw makeFallbackErr(502, 'Gemini TTS returned no audio data.', 'AI_ERROR');
   }
   const raw = Buffer.from(inline.data, 'base64');
   const mime = String(inline.mimeType || '');
@@ -280,5 +340,5 @@ export async function synthesizeWithGemini(input: {
   const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
   const wav = /wav/i.test(mime) ? raw : pcmToWav(raw, sampleRate);
   console.log(`[tts:gemini] model=${GEMINI_TTS_MODEL} voice=${voice} chars=${cleanText.length} bytes=${wav.length} rate=${sampleRate}`);
-  return { wav, voice };
+  return { wav, voice, spokenText: cleanText };
 }

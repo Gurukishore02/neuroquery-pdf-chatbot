@@ -164,6 +164,10 @@ export interface SpeakOptions {
   voice?: string; // Gemini voice name or "browser"
   rate?: number;
   romanized?: boolean;
+  /** Target language prompt name (e.g. "English", "Telugu (తెలుగు)"). */
+  language?: string;
+  /** When true, ask Gemini to rewrite the answer as a spoken explanation in `language`. */
+  explain?: boolean;
   onLoading?: () => void;
   onStart?: () => void;
   onEnd?: () => void;
@@ -284,7 +288,7 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
   };
 
   api
-    .synthesizeSpeech(text, voice, opts.romanized, controller.signal)
+    .synthesizeSpeech(text, voice, opts.romanized, controller.signal, { language: opts.language, explain: opts.explain })
     .then(async (blob) => {
       if (session !== speechSession) return;
       activeTtsAbort = null;
@@ -317,12 +321,15 @@ export function speakText(text: string, preferredLang: string, opts: SpeakOption
     .catch((err: any) => {
       if (err?.name === 'AbortError' || session !== speechSession) return;
       activeTtsAbort = null;
+      const fallbackText = typeof err?.spokenText === 'string' && err.spokenText ? err.spokenText : text;
       opts.onError?.(
         err?.code === 'RATE_LIMIT' || err?.code === 'NO_API_KEY'
           ? 'Using browser voice (Gemini TTS limit/key unavailable).'
+          : err?.code === 'TTS_TIMEOUT'
+          ? 'Gemini voice was slow — explaining with browser voice.'
           : `Gemini voice unavailable (${err?.message || 'error'}) — using browser voice.`
       );
-      speakWithBrowser(text, preferredLang, rate, session, opts);
+      speakWithBrowser(fallbackText, preferredLang, rate, session, opts);
     });
 
   return { lang, matchedVoice: true };

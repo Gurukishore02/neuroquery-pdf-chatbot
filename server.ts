@@ -857,10 +857,10 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
   }
 });
 
-// Natural Text-to-Speech via Gemini Native TTS (falls back to browser speechSynthesis on client).
+// Natural Text-to-Speech / Voice Explanation via Gemini Native TTS (falls back to browser speechSynthesis on client).
 app.post('/api/audio/speak', voiceLimiter, async (req, res) => {
   try {
-    const { text, voice, romanized } = req.body ?? {};
+    const { text, voice, romanized, language, explain } = req.body ?? {};
     if (typeof text !== 'string' || !text.trim()) {
       res.status(400).json({ error: 'Text is required.' });
       return;
@@ -869,11 +869,17 @@ app.post('/api/audio/speak', voiceLimiter, async (req, res) => {
       text,
       voice: typeof voice === 'string' ? voice : undefined,
       romanized: romanized === true,
+      language: typeof language === 'string' ? language.trim().slice(0, 160) : undefined,
+      explain: explain === true,
     });
     res.setHeader('Content-Type', 'audio/wav');
     res.setHeader('Cache-Control', 'no-store');
     res.send(wav);
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.spokenText) {
+      res.status(err.status || 503).json({ error: err.message, code: err.code, spokenText: err.spokenText });
+      return;
+    }
     sendError(res, err, 'Could not synthesize speech.');
   }
 });

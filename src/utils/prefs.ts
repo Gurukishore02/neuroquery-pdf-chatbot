@@ -3,6 +3,16 @@ const VOICE_LANG_KEY = 'nq-voice-lang';
 const ROMANIZED_KEY = 'nq-romanized';
 const TTS_VOICE_KEY = 'nq-tts-voice';
 const TTS_RATE_KEY = 'nq-tts-rate';
+const AUTO_EXPLAIN_KEY = 'nq-auto-explain';
+
+/** Whether answers should automatically be explained aloud after generation. Off by default. */
+export function getAutoExplain(): boolean {
+  return localStorage.getItem(AUTO_EXPLAIN_KEY) === 'on';
+}
+
+export function setAutoExplain(on: boolean) {
+  localStorage.setItem(AUTO_EXPLAIN_KEY, on ? 'on' : 'off');
+}
 
 /** Whether answers should include live web search (on by default). */
 export function getWebSearch(): boolean {
