@@ -49,7 +49,7 @@ async function geminiChain(
   throw lastErr;
 }
 
-async function callGemini(model: string, payload: Record<string, unknown>, timeoutMs = 60_000): Promise<any> {
+async function callGemini(model: string, payload: Record<string, unknown>, timeoutMs = 40_000): Promise<any> {
   let res: Response;
   try {
     res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(getGeminiApiKey())}`, {
@@ -83,26 +83,113 @@ async function callGemini(model: string, payload: Record<string, unknown>, timeo
 
 function textFromGemini(data: any): string {
   return (data?.candidates?.[0]?.content?.parts ?? [])
+    .filter((p: any) => !p?.thought)
     .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
     .join('')
     .trim();
 }
 
+/** Escapes literal control characters (\n, \r, \t) inside quoted JSON strings and strips trailing commas. */
+function repairJsonText(input: string): string {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
 function parseJson(text: string): any {
-  const cleaned = text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const m = cleaned.match(/\{[\s\S]*\}/);
-    if (m) {
+  const cleaned = text.replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+  const candidates = [cleaned];
+  const m = cleaned.match(/\{[\s\S]*\}/);
+  if (m && m[0] !== cleaned) candidates.push(m[0]);
+  for (const c of candidates) {
+    try {
+      return JSON.parse(c);
+    } catch {
+      /* try repaired */
+    }
+    try {
+      return JSON.parse(repairJsonText(c));
+    } catch {
+      /* try next candidate */
+    }
+  }
+  throw new HttpError(502, 'The model returned malformed JSON.', 'MALFORMED_JSON');
+}
+
+/** Calls Gemini models in sequence and retries/falls back if a model returns malformed or truncated JSON. */
+async function geminiJsonChain(
+  models: string[],
+  payload: Record<string, unknown>,
+  opts: { timeoutMs?: number; maxWaitMs?: number } = {}
+): Promise<any> {
+  if (!hasApiKey()) {
+    throw new HttpError(503, 'GEMINI_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
+  }
+  let lastErr: any;
+  for (let round = 0; round < 2; round++) {
+    let shortestWait = Infinity;
+    for (const model of models) {
       try {
-        return JSON.parse(m[0]);
-      } catch {
-        /* fall through to HttpError */
+        const data = await callGemini(model, payload, opts.timeoutMs ?? 60_000);
+        const finishReason = data?.candidates?.[0]?.finishReason;
+        const rawText = textFromGemini(data) || '{}';
+        try {
+          return parseJson(rawText);
+        } catch (parseErr: any) {
+          console.warn(
+            `[gemini:json] model=${model} finish=${finishReason ?? 'unknown'} chars=${rawText.length} — retrying on next model`
+          );
+          // Retry with a slightly cleaner failure code so the loop falls back to the next model.
+          lastErr = parseErr;
+          continue;
+        }
+      } catch (err: any) {
+        lastErr = err;
+        if (!(err instanceof HttpError) || (err.code !== 'RATE_LIMIT' && err.code !== 'AI_ERROR' && err.code !== 'MALFORMED_JSON')) {
+          throw err;
+        }
+        if (err.code === 'RATE_LIMIT') shortestWait = Math.min(shortestWait, (err as any).retryAfterMs ?? 3000);
       }
     }
-    throw new HttpError(502, 'The model returned malformed JSON.', 'AI_ERROR');
+    const maxWait = opts.maxWaitMs ?? 3000;
+    if (round === 0 && lastErr?.code === 'RATE_LIMIT' && shortestWait <= maxWait) {
+      await new Promise((r) => setTimeout(r, shortestWait));
+    } else if (round === 0 && lastErr?.code === 'MALFORMED_JSON') {
+      continue;
+    } else {
+      break;
+    }
   }
+  throw lastErr ?? new HttpError(502, 'Could not parse a valid response from Gemini. Please try again.', 'AI_ERROR');
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +206,7 @@ export async function describeFigure(png: Buffer, pageText: string, fullPage: bo
     ? 'This image is a full page of a PDF (possibly scanned). Transcribe all readable text faithfully, then describe any diagrams or charts.'
     : 'This image is a figure from a PDF page. Describe precisely what it shows: type of visual, every label, number, axis, legend, step or arrow you can read, and the key takeaway.';
 
-  const data = await geminiChain(
+  const parsed = await geminiJsonChain(
     VISION_MODELS,
     {
       systemInstruction: {
@@ -143,14 +230,13 @@ export async function describeFigure(png: Buffer, pageText: string, fullPage: bo
       ] satisfies GeminiContent[],
       generationConfig: {
         temperature: 0.1,
-        maxOutputTokens: fullPage ? 1800 : 700,
+        maxOutputTokens: fullPage ? 2500 : 1000,
         responseMimeType: 'application/json',
       },
     },
     { maxWaitMs: 10000 }
   );
 
-  const parsed = parseJson(textFromGemini(data) || '{}');
   return {
     title: String(parsed.title || 'Figure').slice(0, 120),
     kind: String(parsed.kind || 'other').slice(0, 40),
@@ -185,15 +271,14 @@ export async function explainFigures(question: string, figures: FigureInput[]): 
     parts.push({ text: `Figure ${f.id} (page ${f.page}): ${f.title}` });
     parts.push({ inlineData: { mimeType: 'image/png', data: f.png.toString('base64') } });
   }
-  const data = await geminiChain(VISION_MODELS, {
+  const parsed = await geminiJsonChain(VISION_MODELS, {
     contents: [{ role: 'user', parts }] satisfies GeminiContent[],
     generationConfig: {
       temperature: 0.2,
-      maxOutputTokens: 1200,
+      maxOutputTokens: 2048,
       responseMimeType: 'application/json',
     },
   });
-  const parsed = parseJson(textFromGemini(data) || '{}');
   const out: Record<string, string> = {};
   for (const f of figures) if (typeof parsed?.explanations?.[f.id] === 'string') out[f.id] = parsed.explanations[f.id];
   return out;
@@ -300,7 +385,7 @@ Rules:
   Only compare facts about the SAME subject. Use document_only / web_only when the other side has nothing comparable. "document"/"web" must be "" when that side says nothing.
 - Arithmetic: double-check percentages and ratios before writing them.
 
-Reply with one JSON object only:
+Reply with ONE valid JSON object only (escape any double quotes inside string values as \\" and newlines as \\n; no trailing commas):
 {"answer": string, "example": string, "pageNumbers": number[], "relevantExcerpt": string, "isFoundInDocument": boolean, "topic": string, "suggestedFollowUps": string[], "comparison": string, "agreement": string, "analysis": {"claims": [{"claim": string, "document": string, "web": string, "status": string, "sources": number[]}], "best": {"source": string, "answer": string, "reason": string}, "documentConfidence": number, "webConfidence": number}}`;
 
 export async function composeAnswer(input: {
@@ -365,7 +450,7 @@ export async function composeAnswer(input: {
     { role: 'user', parts: [{ text: input.question }] },
   ];
 
-  const data = await geminiChain(
+  const p = await geminiJsonChain(
     ANSWER_MODELS,
     {
       systemInstruction: {
@@ -374,14 +459,13 @@ export async function composeAnswer(input: {
       contents,
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 2600,
+        maxOutputTokens: 4096,
         responseMimeType: 'application/json',
       },
     },
     { maxWaitMs: 6000 }
   );
 
-  const p = parseJson(textFromGemini(data) || '{}');
   if (process.env.DEBUG_AI) console.log('[composeAnswer:gemini]', JSON.stringify(p.analysis));
   const found = p.isFoundInDocument !== false;
   const pageNumbers: number[] =

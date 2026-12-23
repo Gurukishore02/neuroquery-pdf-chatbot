@@ -224,7 +224,10 @@ async function callGeminiOnce(model: string, messages: ChatMsg[], maxTokens: num
     throw err;
   }
 
-  const content: string | undefined = data?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('');
+  const content: string | undefined = data?.candidates?.[0]?.content?.parts
+    ?.filter((p: any) => !p?.thought)
+    .map((p: any) => p?.text || '')
+    .join('');
   if (!content) {
     const err: any = new Error('Gemini returned an empty response.');
     err.status = 502;
@@ -279,22 +282,60 @@ export async function askJson(messages: ChatMsg[], maxTokens = 1200): Promise<an
   throw new HttpError(502, lastErr?.message || 'All Gemini models failed.', 'AI_ERROR');
 }
 
-function parseJson(text: string): any {
-  const cleaned = text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const match = cleaned.match(/\{[\s\S]*\}/);
-    if (match) {
-      try {
-        return JSON.parse(match[0]);
-      } catch {
-        /* fall through */
+function repairJsonText(input: string): string {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+      } else {
+        out += ch;
       }
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
     }
-    const err: any = new Error('The model returned malformed JSON.');
-    err.status = 502;
-    err.retryable = true;
-    throw err;
   }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function parseJson(text: string): any {
+  const cleaned = text.replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+  const candidates = [cleaned];
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (match && match[0] !== cleaned) candidates.push(match[0]);
+  for (const c of candidates) {
+    try {
+      return JSON.parse(c);
+    } catch {
+      /* try repaired */
+    }
+    try {
+      return JSON.parse(repairJsonText(c));
+    } catch {
+      /* fall through */
+    }
+  }
+  const err: any = new Error('The model returned malformed JSON.');
+  err.status = 502;
+  err.retryable = true;
+  throw err;
 }
