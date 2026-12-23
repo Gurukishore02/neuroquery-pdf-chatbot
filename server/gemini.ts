@@ -225,9 +225,11 @@ function pcmToWav(pcm: Buffer, sampleRate = 24000): Buffer {
 async function buildSpokenExplanation(text: string, targetLanguage?: string, romanized?: boolean): Promise<string> {
   const clean = stripMarkdownForTts(text).slice(0, 1800);
   if (!clean || !targetLanguage || targetLanguage === 'auto') return clean;
-  const romanNote = romanized
-    ? ' Write any Indian-language explanation (Telugu, Hindi, Tamil, etc.) in natural English/Latin letters (Tenglish/Hinglish), keeping technical terms in English.'
-    : '';
+  const isIndianTarget = /(telugu|tenglish|hindi|hinglish|tamil|tanglish|kannada|malayalam|bengali|marathi|gujarati|punjabi)/i.test(targetLanguage);
+  const romanNote =
+    romanized && isIndianTarget
+      ? ' Write any Indian-language explanation (Telugu, Hindi, Tamil, etc.) in natural English/Latin letters (Tenglish/Hinglish), keeping technical terms in English.'
+      : '';
   for (const model of GEMINI_STT_MODELS) {
     try {
       const res = await fetch(

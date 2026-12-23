@@ -321,13 +321,41 @@ export async function composeAnswer(input: {
   if (input.web?.summary) {
     parts.push(`Web findings:\n${input.web.summary}\nSources (numbered): ${input.web.sources.map((s, i) => `[${i + 1}] ${s.url}`).join(', ')}`);
   }
-  const romanRule = input.romanized
-    ? ' Write any Telugu, Hindi, Tamil, Kannada, Malayalam, or other Indian-language response naturally in ENGLISH/LATIN LETTERS (Romanized Tenglish / Hinglish / Tanglish, e.g. "**Network core** ante edge networks madhya unde central high-speed backbone..."), NOT native scripts like తెలుగు or हिन्दी. Keep the full natural Telugu/Hindi meaning and tone, and keep English technical terms in English.'
-    : '';
-  const langInstruction =
-    input.language && input.language !== 'auto'
-      ? `Language rule: Write "answer", "example", "topic", "comparison", "suggestedFollowUps", and "analysis" descriptions in ${input.language}.${romanRule} Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`
-      : `Language rule: Reply in the same language the user asked their question in (if they wrote or spoke in Telugu/Tenglish, respond in Telugu; if Hindi/Hinglish, respond in Hindi; if English, respond in English).${romanRule} Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`;
+  const targetLang = (input.language || 'auto').trim();
+  const isAuto = !targetLang || targetLang.toLowerCase() === 'auto';
+  const isExplicitEnglish = !isAuto && /^english\b/i.test(targetLang);
+  const isExplicitRoman = !isAuto && /(tenglish|hinglish|tanglish)/i.test(targetLang);
+  const isExplicitIndian =
+    !isAuto && /(telugu|tenglish|hindi|hinglish|tamil|tanglish|kannada|malayalam|bengali|marathi|gujarati|punjabi)/i.test(targetLang);
+
+  let langInstruction: string;
+  if (isExplicitEnglish) {
+    langInstruction =
+      'Language rule (STRICT): Reply ONLY in clear, natural standard English. Do NOT use any Telugu, Tenglish, Hindi, or other non-English words anywhere in "answer", "example", "topic", "comparison", "suggestedFollowUps", or "analysis". Keep "relevantExcerpt" copied VERBATIM from the document.';
+  } else if (isExplicitRoman) {
+    langInstruction =
+      `Language rule (STRICT): Write "answer", "example", "topic", "comparison", "suggestedFollowUps", and "analysis" descriptions in ${targetLang}, using natural English/Latin letters (NOT native scripts like తెలుగు or हिन्दी). Keep English technical terms in English. Keep "relevantExcerpt" copied VERBATIM in the document's original language.`;
+  } else if (!isAuto) {
+    const romanRule =
+      input.romanized && isExplicitIndian
+        ? ' Write the Indian-language response in natural English/Latin letters (romanized script, NOT native script), keeping English technical terms in English.'
+        : '';
+    langInstruction =
+      `Language rule (STRICT): Write "answer", "example", "topic", "comparison", "suggestedFollowUps", and "analysis" descriptions in ${targetLang}.${romanRule} Keep "relevantExcerpt" copied VERBATIM in the document's original language (do not translate the quote).`;
+  } else {
+    const indianScriptNote = input.romanized
+      ? 'written in natural English/Latin letters (romanized script, NOT native script like తెలుగు or हिन्दी)'
+      : 'in its native script';
+    langInstruction =
+      'Language rule (STRICT — match ONLY the language and style of the user\'s LATEST question): ' +
+      'Ignore the language of earlier messages in the conversation history if the user switched languages. ' +
+      '- If the latest question is in standard English -> reply strictly in clear, standard English ONLY (ZERO Telugu/Tenglish/Hindi words!). ' +
+      `- If the latest question is in Tenglish (Telugu words typed in English letters, e.g. "ante", "cheppu", "entha", "gurinchi", "ela", "em", "ikkada", "idi") -> reply in natural Tenglish (Telugu written in English letters). ` +
+      `- If the latest question is in Telugu script (తెలుగు) -> reply in Telugu ${indianScriptNote}. ` +
+      `- If the latest question is in Hindi / Hinglish -> reply in Hindi matching the user's style (${input.romanized ? 'English/Latin letters for Hinglish' : 'Devanagari or Hinglish matching the question'}). ` +
+      '- For any other language (Tamil, Kannada, Malayalam, Spanish, French, etc.) -> reply in that exact same language. ' +
+      'Never translate or mix languages unasked. Keep "relevantExcerpt" copied VERBATIM in the document\'s original language (do not translate the quote).';
+  }
 
   const contents: GeminiContent[] = [
     ...input.history.map((h) => ({

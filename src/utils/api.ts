@@ -145,6 +145,13 @@ export const api = {
   // Chat
   ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal, languageOverride?: string) => {
     const lang = findVoiceLanguage(languageOverride || getVoiceLang());
+    const isExplicitNonIndian = lang.code !== 'auto' && !/^(te|hi|ta|kn|ml|bn|mr|gu|pa)(-|$)/.test(lang.code);
+    const sendRomanized =
+      lang.code === 'te-roman' || lang.code === 'hi-roman'
+        ? true
+        : isExplicitNonIndian
+          ? false
+          : getRomanized();
     return request<{ chat: ChatSummary; userMessage: ChatMessage; assistantMessage: ChatMessage }>(
       '/api/chat',
       send(
@@ -155,7 +162,7 @@ export const api = {
           chatId: chatId || undefined,
           webSearch: getWebSearch(),
           language: lang.promptName || 'auto',
-          romanized: getRomanized() || lang.code === 'te-roman' || lang.code === 'hi-roman',
+          romanized: sendRomanized,
         },
         signal
       )

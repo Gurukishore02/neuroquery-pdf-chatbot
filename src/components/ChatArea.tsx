@@ -214,11 +214,18 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
     const chosenCode = langOverride || voiceLangRef.current;
     const chosenLang = findVoiceLanguage(chosenCode);
+    const isExplicitNonIndian = chosenCode !== 'auto' && !/^(te|hi|ta|kn|ml|bn|mr|gu|pa)(-|$)/.test(chosenCode);
+    const ttsRomanized =
+      chosenCode === 'te-roman' || chosenCode === 'hi-roman'
+        ? true
+        : isExplicitNonIndian
+          ? false
+          : romanizedRef.current;
     const preferred = romanizedRef.current && !/[\u0900-\u0DFF]/.test(fullText) && chosenCode === 'auto' ? 'en-IN' : chosenCode;
     const { lang, matchedVoice } = speakText(fullText, preferred, {
       voice: ttsVoiceRef.current,
       rate: ttsRateRef.current,
-      romanized: romanizedRef.current,
+      romanized: ttsRomanized,
       language: chosenLang.promptName || 'auto',
       explain: explainMode && Boolean(chosenLang.promptName),
       onLoading: () => {
