@@ -19,8 +19,8 @@ export const DATA_DIR = path.resolve(process.env.DATA_DIR || 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-const DATABASE_URL = process.env.DATABASE_URL?.trim() || '';
-export const IS_POSTGRES = Boolean(DATABASE_URL);
+const RAW_DATABASE_URL = (process.env.DATABASE_URL || '').trim().replace(/^["']|["']$/g, '').replace(/^DATABASE_URL=/i, '').trim();
+export const IS_POSTGRES = Boolean(RAW_DATABASE_URL);
 export const DB_KIND: 'postgres' | 'sqlite' = IS_POSTGRES ? 'postgres' : 'sqlite';
 
 // Return PostgreSQL BIGINT (OID 20: timestamps, COUNT(*), SUM(...), file sizes) as JS numbers.
@@ -29,11 +29,24 @@ pg.types.setTypeParser(20, (v: string) => Number(v));
 
 let sqliteDb: DatabaseSync | null = null;
 let pgPool: pg.Pool | null = null;
+let pgHostForLog = '';
 
 if (IS_POSTGRES) {
-  const isLocal = /localhost|127\.0\.0\.1/i.test(DATABASE_URL);
+  let cleanUrl = RAW_DATABASE_URL;
+  let isLocal = /localhost|127\.0\.0\.1/i.test(cleanUrl);
+  try {
+    const parsed = new URL(cleanUrl);
+    pgHostForLog = parsed.hostname;
+    isLocal = /^(localhost|127\.0\.0\.1|::1)$/i.test(parsed.hostname);
+    // In pg v8.18+, ?sslmode=require overrides ssl:{rejectUnauthorized:false} and can fail on pooler certs.
+    parsed.searchParams.delete('sslmode');
+    cleanUrl = parsed.toString();
+  } catch {
+    // Keep cleanUrl as-is; initDb() will print a helpful redacted error if invalid.
+  }
+
   pgPool = new pg.Pool({
-    connectionString: DATABASE_URL,
+    connectionString: cleanUrl,
     ssl: isLocal ? false : { rejectUnauthorized: false },
     max: Number(process.env.PG_POOL_MAX) || 10,
     idleTimeoutMillis: 30_000,
@@ -44,6 +57,24 @@ if (IS_POSTGRES) {
   });
 } else {
   sqliteDb = new DatabaseSync(path.join(DATA_DIR, 'neuroquery.db'));
+}
+
+function describePgError(err: any): string {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || err);
+  if (/\[?YOUR-PASSWORD\]?/i.test(RAW_DATABASE_URL)) {
+    return 'DATABASE_URL still contains the placeholder [YOUR-PASSWORD]. Replace it with your actual Supabase database password (URL-encoded if it has special characters).';
+  }
+  if (code === 'ENETUNREACH' || /^db\.[a-z0-9]+\.supabase\.co$/i.test(pgHostForLog)) {
+    return `Cannot reach ${pgHostForLog || 'database host'} (${code || 'network error'}). Supabase Direct connection is IPv6-only, while Render Free requires IPv4. Use the Supabase "Session pooler" URI (aws-*.pooler.supabase.com:5432) instead.`;
+  }
+  if (code === '28P01' || /password authentication failed/i.test(msg)) {
+    return 'PostgreSQL password authentication failed. Double-check your Supabase DB password in DATABASE_URL (URL-encode special characters like @ # % ? /).';
+  }
+  if (code === 'ENOTFOUND' || /Invalid URL/i.test(msg)) {
+    return `Invalid or unreachable DATABASE_URL host (${pgHostForLog || 'parse error'}). Paste only the raw Session pooler URI without extra spaces or quotes.`;
+  }
+  return `PostgreSQL connection failed (${code || 'error'}): ${msg}`;
 }
 
 /** Converts SQLite `?` placeholders (outside single-quoted literals) to PostgreSQL `$1, $2, ...`. */
@@ -111,7 +142,8 @@ export async function initDb(): Promise<void> {
   if (initialized) return;
 
   if (pgPool) {
-    await pgPool.query(`
+    try {
+      await pgPool.query(`
       CREATE TABLE IF NOT EXISTS users (
         id             TEXT PRIMARY KEY,
         name           TEXT NOT NULL,
@@ -215,6 +247,9 @@ export async function initDb(): Promise<void> {
       ALTER TABLE figures ENABLE ROW LEVEL SECURITY;
       ALTER TABLE file_blobs ENABLE ROW LEVEL SECURITY;
     `);
+    } catch (err) {
+      throw new Error(describePgError(err));
+    }
   } else {
     const db = sqliteDb!;
     db.exec(`
