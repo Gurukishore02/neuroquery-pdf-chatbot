@@ -11,6 +11,7 @@ import {
   LogOut,
   MessageSquareText,
   Moon,
+  SquarePen,
   Sun,
   UploadCloud,
   UserRound,
@@ -32,6 +33,7 @@ interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
   onNavigate: (view: View) => void;
+  onNewChat: () => void;
   onUpload: () => void;
   onToggleTheme: () => void;
   onSignOut: () => void;
@@ -111,6 +113,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpen,
   onClose,
   onNavigate,
+  onNewChat,
   onUpload,
   onToggleTheme,
   onSignOut,
@@ -144,11 +147,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </div>
 
-        {/* Upload */}
-        <div className="px-3 pb-3">
+        {/* Upload + New chat */}
+        <div className="space-y-1.5 px-3 pb-3">
           <button onClick={onUpload} className="btn-primary w-full">
             <UploadCloud className="h-4 w-4" />
             Upload document
+          </button>
+          <button onClick={onNewChat} className="btn-secondary w-full">
+            <SquarePen className="h-4 w-4" />
+            New chat
           </button>
         </div>
 

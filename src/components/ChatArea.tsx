@@ -25,6 +25,7 @@ import { displayName } from '../utils/formatters.ts';
 
 interface ChatAreaProps {
   doc: DocumentInfo | null;
+  chatKey?: string | null;
   messages: ChatMessage[];
   isAsking: boolean;
   isBooting: boolean;
@@ -38,6 +39,7 @@ interface ChatAreaProps {
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
   doc,
+  chatKey,
   messages,
   isAsking,
   isBooting,
@@ -67,11 +69,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [input]);
 
-  // Reset the draft and focus the composer when the document changes.
+  // Reset the draft and focus the composer when the document or active chat changes.
   useEffect(() => {
     setInput('');
     if (doc && window.matchMedia('(pointer: fine)').matches) textareaRef.current?.focus();
-  }, [doc?.id]);
+  }, [doc?.id, chatKey]);
 
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();

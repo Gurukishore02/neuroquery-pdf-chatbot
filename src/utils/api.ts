@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  ChatSummary,
   DashboardData,
   DocumentInfo,
   DocumentSummary,
@@ -70,19 +71,36 @@ export const api = {
   // Documents
   samples: () => request<{ samples: SampleDocumentItem[] }>('/api/samples'),
   documents: () => request<{ documents: DocumentSummary[] }>('/api/documents'),
-  openDocument: (id: string) =>
-    request<{ document: DocumentInfo; messages: ChatMessage[] }>(`/api/documents/${encodeURIComponent(id)}`),
+  openDocument: (id: string, chatId?: string) =>
+    request<{ document: DocumentInfo; chats: ChatSummary[]; activeChatId: string | null; messages: ChatMessage[] }>(
+      `/api/documents/${encodeURIComponent(id)}${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''}`
+    ),
   upload: (name: string, base64: string) =>
     request<{ document: DocumentInfo; warning?: string }>('/api/documents', send('POST', { name, base64 })),
   renameDocument: (id: string, name: string) =>
     request<{ ok: true }>(`/api/documents/${encodeURIComponent(id)}`, send('PATCH', { name })),
   deleteDocument: (id: string) => request<{ ok: true }>(`/api/documents/${encodeURIComponent(id)}`, send('DELETE')),
-  clearChat: (id: string) => request<{ ok: true }>(`/api/documents/${encodeURIComponent(id)}/messages`, send('DELETE')),
+  clearChat: (id: string, chatId?: string | null) =>
+    request<{ ok: true }>(
+      `/api/documents/${encodeURIComponent(id)}/messages${chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''}`,
+      send('DELETE')
+    ),
+
+  // Chat threads
+  listChats: (documentId: string) =>
+    request<{ chats: ChatSummary[] }>(`/api/documents/${encodeURIComponent(documentId)}/chats`),
+  createChat: (documentId: string, title?: string) =>
+    request<{ chat: ChatSummary }>(`/api/documents/${encodeURIComponent(documentId)}/chats`, send('POST', { title })),
+  getChatMessages: (chatId: string) =>
+    request<{ chat: ChatSummary; messages: ChatMessage[] }>(`/api/chats/${encodeURIComponent(chatId)}/messages`),
+  renameChat: (chatId: string, title: string) =>
+    request<{ chat: ChatSummary }>(`/api/chats/${encodeURIComponent(chatId)}`, send('PATCH', { title })),
+  deleteChat: (chatId: string) => request<{ ok: true }>(`/api/chats/${encodeURIComponent(chatId)}`, send('DELETE')),
 
   // Chat
-  ask: (documentId: string, question: string, signal?: AbortSignal) =>
-    request<{ userMessage: ChatMessage; assistantMessage: ChatMessage }>(
+  ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal) =>
+    request<{ chat: ChatSummary; userMessage: ChatMessage; assistantMessage: ChatMessage }>(
       '/api/chat',
-      send('POST', { documentId, question, webSearch: getWebSearch() }, signal)
+      send('POST', { documentId, question, chatId: chatId || undefined, webSearch: getWebSearch() }, signal)
     ),
 };

@@ -29,6 +29,7 @@ function likeParam(search: string): string {
 
 function removeUploadedDocument(doc: DocumentRow, forgetText: (id: string) => void) {
   q.run('DELETE FROM messages WHERE document_id = ?', doc.id);
+  q.run('DELETE FROM chats WHERE document_id = ?', doc.id);
   q.run('DELETE FROM documents WHERE id = ?', doc.id);
   fs.rmSync(doc.file_path, { force: true });
   forgetText(doc.id);
@@ -205,6 +206,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
       .all<{ id: string; text: string; document_id: string; created_at: number; user_id: string; user_name: string; user_email: string; answer_meta: string | null }>(
         `SELECT m.id, m.text, m.document_id, m.created_at, u.id AS user_id, u.name AS user_name, u.email AS user_email,
            (SELECT a.meta FROM messages a WHERE a.user_id = m.user_id AND a.document_id = m.document_id
+              AND COALESCE(a.chat_id, '') = COALESCE(m.chat_id, '')
               AND a.role = 'assistant' AND a.created_at > m.created_at ORDER BY a.created_at LIMIT 1) AS answer_meta
          FROM messages m JOIN users u ON u.id = m.user_id
          WHERE m.role = 'user' ${where}

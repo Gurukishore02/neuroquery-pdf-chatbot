@@ -11,7 +11,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { DATA_DIR, UPLOAD_DIR, newId, q } from './db.ts';
+import { DATA_DIR, UPLOAD_DIR, newId, q, titleFromQuestion } from './db.ts';
 import type { UserRow } from './db.ts';
 import { hashPassword } from './auth.ts';
 import { SAMPLE_DOCUMENTS } from './samplePdfs.ts';
@@ -153,18 +153,25 @@ function upsertUser(opts: { email: string; name: string; role: 'user' | 'admin';
 
 function addConversation(userId: string, documentId: string, items: QA[], startAt: number, gapMs: number) {
   let t = startAt;
+  const chatId = newId('chat');
+  const title = items[0] ? titleFromQuestion(items[0].question) : 'New chat';
+  q.run(
+    'INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    chatId, userId, documentId, title, startAt, startAt
+  );
   for (const qa of items) {
     q.run(
-      'INSERT INTO messages (id, user_id, document_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      newId('msg'), userId, documentId, 'user', qa.question, '{}', t
+      'INSERT INTO messages (id, user_id, document_id, chat_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      newId('msg'), userId, documentId, chatId, 'user', qa.question, '{}', t
     );
     const meta = { pageNumbers: [qa.page], relevantExcerpt: qa.excerpt, isFoundInDocument: true, topic: qa.topic, suggestedFollowUps: qa.followUps };
     q.run(
-      'INSERT INTO messages (id, user_id, document_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      newId('msg'), userId, documentId, 'assistant', qa.answer, JSON.stringify(meta), t + 4000
+      'INSERT INTO messages (id, user_id, document_id, chat_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      newId('msg'), userId, documentId, chatId, 'assistant', qa.answer, JSON.stringify(meta), t + 4000
     );
     t += gapMs;
   }
+  q.run('UPDATE chats SET updated_at = ? WHERE id = ?', t, chatId);
   return t;
 }
 

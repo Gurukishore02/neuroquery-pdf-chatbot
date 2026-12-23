@@ -14,7 +14,7 @@ import { AdminOverviewPage } from './components/admin/AdminOverviewPage.tsx';
 import { AdminUsersPage } from './components/admin/AdminUsersPage.tsx';
 import { AdminDocumentsPage } from './components/admin/AdminDocumentsPage.tsx';
 import { AdminActivityPage } from './components/admin/AdminActivityPage.tsx';
-import type { ChatMessage, Citation, DocumentInfo, HealthStatus, User, FigureBox } from './types.ts';
+import type { ChatMessage, ChatSummary, Citation, DocumentInfo, HealthStatus, User, FigureBox } from './types.ts';
 import { api, ApiError, UNAUTHORIZED_EVENT } from './utils/api.ts';
 import { readFileAsBase64, uploadKind } from './utils/formatters.ts';
 import { ADMIN_VIEWS, useHashRoute, View } from './utils/router.ts';
@@ -68,6 +68,8 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
   const [isMenuOpen, setIsMenuOpen] = useState(false);
 
   const [doc, setDoc] = useState<DocumentInfo | null>(null);
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoadingDoc, setIsLoadingDoc] = useState(false);
   const [isAsking, setIsAsking] = useState(false);
@@ -82,6 +84,7 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
 
   const chatAbort = useRef<AbortController | null>(null);
   const loadingDocId = useRef<string | null>(null);
+  const loadingChatId = useRef<string | null>(null);
 
   const notify = useCallback((message: string, tone: ToastState['tone'] = 'info') => setToast({ message, tone, id: Date.now() }), []);
 
@@ -98,18 +101,21 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
     return () => window.removeEventListener('focus', refreshHealth);
   }, [refreshHealth]);
 
-  // Load a document (and its saved chat) from the server.
+  // Load a document (and its saved chats) from the server.
   const loadDocument = useCallback(
-    async (id: string) => {
+    async (id: string, chatId?: string) => {
       chatAbort.current?.abort();
       setIsAsking(false);
       loadingDocId.current = id;
+      loadingChatId.current = null;
       setIsLoadingDoc(true);
       try {
-        const r = await api.openDocument(id);
+        const r = await api.openDocument(id, chatId);
         if (loadingDocId.current !== id) return; // a newer request won
         setDoc(r.document);
-        setMessages(r.messages);
+        setChats(Array.isArray(r.chats) ? r.chats : []);
+        setActiveChatId(r.activeChatId);
+        setMessages(Array.isArray(r.messages) ? r.messages : []);
         setCitation({ page: 1, nonce: Date.now() });
         setMobileView('chat');
         localStorage.setItem(LAST_DOC_KEY, id);
@@ -127,7 +133,33 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
     [navigate, notify]
   );
 
-  // The chat route drives which document is loaded (so refresh / back / links all work).
+  // Switch between saved chats on the currently open document without re-downloading the PDF.
+  const selectChat = useCallback(
+    async (chatId: string) => {
+      if (!doc || chatId === activeChatId) return;
+      chatAbort.current?.abort();
+      setIsAsking(false);
+      loadingChatId.current = chatId;
+      try {
+        const r = await api.getChatMessages(chatId);
+        if (loadingChatId.current !== chatId) return;
+        setActiveChatId(chatId);
+        setMessages(r.messages);
+        setChats((prev) => prev.map((c) => (c.id === chatId ? r.chat : c)));
+        setMobileView('chat');
+        setCitation((c) => (c ? { ...c, excerpt: undefined } : c));
+        window.history.replaceState(null, '', `#/chat/${encodeURIComponent(doc.id)}/${encodeURIComponent(chatId)}`);
+      } catch (err: any) {
+        if (loadingChatId.current !== chatId) return;
+        notify(err.message || 'Could not load that chat.', 'error');
+      } finally {
+        if (loadingChatId.current === chatId) loadingChatId.current = null;
+      }
+    },
+    [doc, activeChatId, notify]
+  );
+
+  // The chat route drives which document (and optional chat thread) is loaded.
   useEffect(() => {
     if (route.view !== 'chat') return;
     const id = route.docId ?? localStorage.getItem(LAST_DOC_KEY);
@@ -136,9 +168,15 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
       navigate({ view: 'chat', docId: id });
       return;
     }
-    if (doc?.id !== id && loadingDocId.current !== id) loadDocument(id);
+    if (doc?.id !== id && loadingDocId.current !== id) {
+      void loadDocument(id, route.chatId);
+      return;
+    }
+    if (doc?.id === id && route.chatId && route.chatId !== activeChatId && loadingChatId.current !== route.chatId) {
+      void selectChat(route.chatId);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route.view, route.docId]);
+  }, [route.view, route.docId, route.chatId]);
 
   // Non-admins who open an admin link are sent to their dashboard.
   useEffect(() => {
@@ -148,12 +186,27 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
 
   const goTo = (view: View) => {
     setIsMenuOpen(false);
-    navigate(view === 'chat' && doc ? { view, docId: doc.id } : { view });
+    navigate(view === 'chat' && doc ? { view, docId: doc.id, chatId: activeChatId ?? undefined } : { view });
   };
 
-  const openDocument = (id: string) => {
+  const openDocument = (id: string, chatId?: string) => {
     setIsMenuOpen(false);
-    navigate({ view: 'chat', docId: id });
+    navigate({ view: 'chat', docId: id, chatId });
+  };
+
+  const startNewChat = () => {
+    setIsMenuOpen(false);
+    stopAsking();
+    loadingChatId.current = null;
+    if (!doc) {
+      navigate({ view: 'chat' });
+      return;
+    }
+    setActiveChatId(null);
+    setMessages([]);
+    setMobileView('chat');
+    setCitation((c) => (c ? { ...c, excerpt: undefined } : c));
+    navigate({ view: 'chat', docId: doc.id });
   };
 
   const uploadFile = async (file: File) => {
@@ -203,9 +256,13 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
 
     const controller = new AbortController();
     chatAbort.current = controller;
+    const targetChatId = activeChatId;
     try {
-      const { userMessage, assistantMessage } = await api.ask(docId, question, controller.signal);
+      const { chat, userMessage, assistantMessage } = await api.ask(docId, question, targetChatId, controller.signal);
+      setActiveChatId(chat.id);
+      setChats((prev) => [chat, ...prev.filter((c) => c.id !== chat.id)]);
       setMessages((prev) => [...prev.map((m) => (m.id === pending.id ? userMessage : m)), assistantMessage]);
+      window.history.replaceState(null, '', `#/chat/${encodeURIComponent(docId)}/${encodeURIComponent(chat.id)}`);
       if (assistantMessage.pageNumbers?.length) {
         setCitation({ page: assistantMessage.pageNumbers[0], excerpt: assistantMessage.relevantExcerpt || undefined, nonce: Date.now() });
       }
@@ -234,12 +291,51 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
     setIsAsking(false);
   };
 
+  const renameChat = async (chatId: string, title: string) => {
+    try {
+      const { chat } = await api.renameChat(chatId, title);
+      setChats((prev) => prev.map((c) => (c.id === chatId ? chat : c)));
+    } catch (err: any) {
+      notify(err.message || 'Could not rename chat.', 'error');
+    }
+  };
+
+  const deleteChat = async (chatId: string) => {
+    if (!doc || !window.confirm('Delete this saved chat? Its questions will also be removed from Recent Searches.')) return;
+    stopAsking();
+    try {
+      await api.deleteChat(chatId);
+      const remaining = chats.filter((c) => c.id !== chatId);
+      setChats(remaining);
+      if (activeChatId === chatId) {
+        if (remaining.length > 0) {
+          const next = remaining[0];
+          const r = await api.getChatMessages(next.id);
+          setActiveChatId(next.id);
+          setMessages(r.messages);
+          window.history.replaceState(null, '', `#/chat/${encodeURIComponent(doc.id)}/${encodeURIComponent(next.id)}`);
+        } else {
+          setActiveChatId(null);
+          setMessages([]);
+          window.history.replaceState(null, '', `#/chat/${encodeURIComponent(doc.id)}`);
+        }
+        setCitation((c) => (c ? { ...c, excerpt: undefined } : c));
+      }
+      notify('Chat deleted.', 'success');
+    } catch (err: any) {
+      notify(err.message || 'Could not delete chat.', 'error');
+    }
+  };
+
   const clearChat = async () => {
     if (!doc || !window.confirm('Clear this conversation? Its questions will also be removed from Recent Searches.')) return;
     stopAsking();
     try {
-      await api.clearChat(doc.id);
+      await api.clearChat(doc.id, activeChatId);
       setMessages([]);
+      if (activeChatId) {
+        setChats((prev) => prev.map((c) => (c.id === activeChatId ? { ...c, title: 'New chat', messageCount: 0 } : c)));
+      }
       setCitation((c) => (c ? { ...c, excerpt: undefined } : c));
     } catch (err: any) {
       notify(err.message, 'error');
@@ -267,6 +363,8 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
     if (localStorage.getItem(LAST_DOC_KEY) === id) localStorage.removeItem(LAST_DOC_KEY);
     if (doc?.id === id) {
       setDoc(null);
+      setChats([]);
+      setActiveChatId(null);
       setMessages([]);
     }
   };
@@ -277,6 +375,8 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
       content = (
         <ChatView
           doc={doc}
+          chats={chats}
+          activeChatId={activeChatId}
           messages={messages}
           isAsking={isAsking}
           isLoadingDoc={isLoadingDoc}
@@ -288,6 +388,10 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
           onRetry={(m) => m.retryQuestion && ask(m.retryQuestion, m)}
           onStop={stopAsking}
           onCite={jumpToPage}
+          onNewChat={startNewChat}
+          onSelectChat={(cid) => void selectChat(cid)}
+          onRenameChat={renameChat}
+          onDeleteChat={(cid) => void deleteChat(cid)}
           onClearChat={clearChat}
           onPickDocument={() => navigate({ view: 'documents' })}
           onTogglePdf={() => setIsPdfOpen((v) => !v)}
@@ -359,6 +463,7 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
         isOpen={isMenuOpen}
         onClose={() => setIsMenuOpen(false)}
         onNavigate={goTo}
+        onNewChat={startNewChat}
         onUpload={() => {
           setIsMenuOpen(false);
           setIsUploadOpen(true);

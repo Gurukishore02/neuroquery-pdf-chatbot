@@ -6,7 +6,7 @@ import { displayName } from '../../utils/formatters.ts';
 import { Card, EmptyState, ErrorNote, Page, SecondaryButton, Spinner } from './ui.tsx';
 
 interface Props {
-  onOpenDocument: (id: string) => void;
+  onOpenDocument: (id: string, chatId?: string) => void;
   notify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -99,7 +99,7 @@ export const HistoryPage: React.FC<Props> = ({ onOpenDocument, notify }) => {
                   {list.map((h) => (
                     <li key={h.id}>
                       <button
-                        onClick={() => onOpenDocument(h.documentId)}
+                        onClick={() => onOpenDocument(h.documentId, h.chatId)}
                         className="group flex w-full items-center gap-3.5 px-4 py-3 text-left transition hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
                       >
                         <span className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-400 dark:border-zinc-800">

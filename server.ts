@@ -8,7 +8,8 @@ import { SAMPLE_DOCUMENTS } from './server/samplePdfs.ts';
 // Load .env.local first, then .env. This must run before the modules below read process.env.
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
 const { HttpError, MODELS, askJson, buildContext, forgetText, getPageTexts, hasApiKey } = await import('./server/ai.ts');
-const { DATA_DIR, UPLOAD_DIR, newId, publicDocument, publicMessage, publicUser, q } = await import('./server/db.ts');
+const { DATA_DIR, UPLOAD_DIR, newId, publicChat, publicDocument, publicMessage, publicUser, q, titleFromQuestion } = await import('./server/db.ts');
+type ChatRow = import('./server/db.ts').ChatRow;
 type DocumentRow = import('./server/db.ts').DocumentRow;
 type MessageRow = import('./server/db.ts').MessageRow;
 type UserRow = import('./server/db.ts').UserRow;
@@ -300,6 +301,16 @@ app.get('/api/dashboard', (req, res) => {
   res.json({ stats, recentDocuments: recentDocuments(req.user!, 6), recentSearches: history(req.user!, '', 6) });
 });
 
+function listChats(userId: string, documentId: string) {
+  const rows = q.all<ChatRow & { message_count: number }>(
+    `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id AND m.role = 'user') AS message_count
+     FROM chats c WHERE c.user_id = ? AND c.document_id = ? ORDER BY c.updated_at DESC`,
+    userId,
+    documentId
+  );
+  return rows.map((r) => publicChat(r, r.message_count));
+}
+
 function history(user: UserRow, search: string, limit: number) {
   const rows = search
     ? q.all<MessageRow>(
@@ -313,6 +324,7 @@ function history(user: UserRow, search: string, limit: number) {
     id: m.id,
     question: m.text,
     documentId: m.document_id,
+    chatId: m.chat_id ?? undefined,
     documentName: documentName(m.document_id),
     isSample: SAMPLES.has(m.document_id),
     timestamp: m.created_at,
@@ -327,6 +339,7 @@ app.get('/api/history', (req, res) => {
 
 app.delete('/api/history', (req, res) => {
   q.run('DELETE FROM messages WHERE user_id = ?', req.user!.id);
+  q.run('DELETE FROM chats WHERE user_id = ?', req.user!.id);
   res.json({ ok: true });
 });
 
@@ -353,9 +366,15 @@ app.get('/api/documents/:id/export.pdf', async (req, res) => {
       res.status(404).json({ error: 'Document not found.' });
       return;
     }
-    const messages = q
-      .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND document_id = ? ORDER BY created_at', req.user!.id, doc.id)
-      .map(publicMessage);
+    const chatId = typeof req.query.chatId === 'string' && req.query.chatId ? req.query.chatId : null;
+    const validChat = chatId
+      ? q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ? AND document_id = ?', chatId, req.user!.id, doc.id)
+      : undefined;
+    const messages = (
+      validChat
+        ? q.all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND chat_id = ? ORDER BY created_at', req.user!.id, validChat.id)
+        : q.all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND document_id = ? ORDER BY created_at', req.user!.id, doc.id)
+    ).map(publicMessage);
     const figures = figs.figuresFor(doc.id);
     const pdf = await buildChatPdf({
       user: { name: req.user!.name, email: req.user!.email },
@@ -399,7 +418,7 @@ app.get('/api/documents', (req, res) => {
   res.json({ documents: rows.map((r) => ({ ...publicDocument(r), questionCount: counts.get(r.id) ?? 0 })) });
 });
 
-/** Opens a document: returns its details, file and saved chat, and marks it as recently opened. */
+/** Opens a document: returns its details, file, saved chats and the active chat's messages. */
 app.get('/api/documents/:id', (req, res) => {
   try {
     const doc = resolveDocument(req.user!, req.params.id);
@@ -408,11 +427,22 @@ app.get('/api/documents/:id', (req, res) => {
       return;
     }
     markOpened(req.user!, doc);
-    const messages = q
-      .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND document_id = ? ORDER BY created_at', req.user!.id, doc.id)
-      .map(publicMessage);
+    const chats = listChats(req.user!.id, doc.id);
+    const requestedChatId = typeof req.query.chatId === 'string' && req.query.chatId ? req.query.chatId : null;
+    const activeChat = requestedChatId ? chats.find((c) => c.id === requestedChatId) ?? chats[0] : chats[0];
+    const activeChatId = activeChat?.id ?? null;
+    const messages = activeChatId
+      ? q
+          .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND chat_id = ? ORDER BY created_at', req.user!.id, activeChatId)
+          .map(publicMessage)
+      : [];
     const { base64, ...info } = doc;
-    res.json({ document: { ...info, base64: base64(), figures: figs.figuresFor(doc.id).map(figs.publicFigure) }, messages });
+    res.json({
+      document: { ...info, base64: base64(), figures: figs.figuresFor(doc.id).map(figs.publicFigure) },
+      chats,
+      activeChatId,
+      messages,
+    });
   } catch (err) {
     sendError(res, err, 'Could not open the document.');
   }
@@ -553,6 +583,7 @@ app.delete('/api/documents/:id', (req, res) => {
     return;
   }
   q.run('DELETE FROM messages WHERE user_id = ? AND document_id = ?', req.user!.id, row.id);
+  q.run('DELETE FROM chats WHERE user_id = ? AND document_id = ?', req.user!.id, row.id);
   q.run('DELETE FROM documents WHERE id = ?', row.id);
   fs.rmSync(row.file_path, { force: true });
   forgetText(row.id);
@@ -561,7 +592,95 @@ app.delete('/api/documents/:id', (req, res) => {
 });
 
 app.delete('/api/documents/:id/messages', (req, res) => {
-  q.run('DELETE FROM messages WHERE user_id = ? AND document_id = ?', req.user!.id, req.params.id);
+  const chatId = typeof req.query.chatId === 'string' && req.query.chatId ? req.query.chatId : null;
+  if (chatId) {
+    const chat = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ? AND document_id = ?', chatId, req.user!.id, req.params.id);
+    if (!chat) {
+      res.status(404).json({ error: 'Chat not found.' });
+      return;
+    }
+    q.run('DELETE FROM messages WHERE user_id = ? AND chat_id = ?', req.user!.id, chat.id);
+    q.run("UPDATE chats SET title = 'New chat', updated_at = ? WHERE id = ?", Date.now(), chat.id);
+  } else {
+    q.run('DELETE FROM messages WHERE user_id = ? AND document_id = ?', req.user!.id, req.params.id);
+    q.run('DELETE FROM chats WHERE user_id = ? AND document_id = ?', req.user!.id, req.params.id);
+  }
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Chat threads (multiple saved conversations per document)
+// ---------------------------------------------------------------------------
+app.get('/api/documents/:id/chats', (req, res) => {
+  const doc = resolveDocument(req.user!, req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.', code: 'DOC_NOT_FOUND' });
+    return;
+  }
+  res.json({ chats: listChats(req.user!.id, doc.id) });
+});
+
+app.post('/api/documents/:id/chats', (req, res) => {
+  const doc = resolveDocument(req.user!, req.params.id);
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.', code: 'DOC_NOT_FOUND' });
+    return;
+  }
+  const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 100) : '';
+  const now = Date.now();
+  const chat: ChatRow = {
+    id: newId('chat'),
+    user_id: req.user!.id,
+    document_id: doc.id,
+    title: rawTitle || 'New chat',
+    created_at: now,
+    updated_at: now,
+  };
+  q.run(
+    'INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    chat.id, chat.user_id, chat.document_id, chat.title, chat.created_at, chat.updated_at
+  );
+  res.status(201).json({ chat: publicChat(chat, 0) });
+});
+
+app.get('/api/chats/:chatId/messages', (req, res) => {
+  const chat = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ?', req.params.chatId, req.user!.id);
+  if (!chat) {
+    res.status(404).json({ error: 'Chat not found.', code: 'CHAT_NOT_FOUND' });
+    return;
+  }
+  const messages = q
+    .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND chat_id = ? ORDER BY created_at', req.user!.id, chat.id)
+    .map(publicMessage);
+  const count = q.get<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'user'", chat.id)!.n;
+  res.json({ chat: publicChat(chat, count), messages });
+});
+
+app.patch('/api/chats/:chatId', (req, res) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 100) : '';
+  if (!title) {
+    res.status(400).json({ error: 'Title is required.' });
+    return;
+  }
+  const chat = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ?', req.params.chatId, req.user!.id);
+  if (!chat) {
+    res.status(404).json({ error: 'Chat not found.', code: 'CHAT_NOT_FOUND' });
+    return;
+  }
+  const now = Date.now();
+  q.run('UPDATE chats SET title = ?, updated_at = ? WHERE id = ?', title, now, chat.id);
+  const count = q.get<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'user'", chat.id)!.n;
+  res.json({ chat: publicChat({ ...chat, title, updated_at: now }, count) });
+});
+
+app.delete('/api/chats/:chatId', (req, res) => {
+  const chat = q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ?', req.params.chatId, req.user!.id);
+  if (!chat) {
+    res.status(404).json({ error: 'Chat not found.', code: 'CHAT_NOT_FOUND' });
+    return;
+  }
+  q.run('DELETE FROM messages WHERE user_id = ? AND chat_id = ?', req.user!.id, chat.id);
+  q.run('DELETE FROM chats WHERE id = ?', chat.id);
   res.json({ ok: true });
 });
 
@@ -577,7 +696,7 @@ app.delete('/api/documents/:id/messages', (req, res) => {
  */
 app.post('/api/chat', chatLimiter, async (req, res) => {
   try {
-    const { documentId, question } = req.body ?? {};
+    const { documentId, question, chatId: rawChatId } = req.body ?? {};
     const useWeb = req.body?.webSearch !== false;
     if (typeof question !== 'string' || !question.trim()) {
       res.status(400).json({ error: 'Question is required.' });
@@ -591,6 +710,10 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
     if (!hasApiKey()) {
       throw new HttpError(503, 'GROQ_API_KEY is not configured on the server. Add it to .env.local and restart the server.', 'NO_API_KEY');
     }
+    const existingChat =
+      typeof rawChatId === 'string' && rawChatId
+        ? q.get<ChatRow>('SELECT * FROM chats WHERE id = ? AND user_id = ? AND document_id = ?', rawChatId, req.user!.id, doc.id)
+        : undefined;
 
     const rawPages = await getPageTexts(doc.id, doc.base64());
     const figureRows = figs.figuresFor(doc.id);
@@ -606,10 +729,12 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       return;
     }
 
-    // Last 3 exchanges from the saved conversation give follow-up questions their context.
-    const turns = q
-      .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND document_id = ? ORDER BY created_at DESC LIMIT 6', req.user!.id, doc.id)
-      .reverse();
+    // Last 3 exchanges from this chat thread give follow-up questions their context.
+    const turns = existingChat
+      ? q
+          .all<MessageRow>('SELECT * FROM messages WHERE user_id = ? AND chat_id = ? ORDER BY created_at DESC LIMIT 6', req.user!.id, existingChat.id)
+          .reverse()
+      : [];
     const lastQuestion = [...turns].reverse().find((t) => t.role === 'user')?.text ?? '';
     const retrievalQuery = `${question} ${lastQuestion}`;
     const context = buildContext(pages, retrievalQuery);
@@ -684,17 +809,38 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
 
     // Only successful exchanges are saved, so failed attempts never pollute history.
     const now = Date.now();
-    const userMsg: MessageRow = { id: newId('msg'), user_id: req.user!.id, document_id: doc.id, role: 'user', text: question.trim(), meta: '{}', created_at: now };
-    const botMsg: MessageRow = { id: newId('msg'), user_id: req.user!.id, document_id: doc.id, role: 'assistant', text: rich.answer, meta: JSON.stringify(meta), created_at: now + 1 };
+    let chat: ChatRow;
+    if (existingChat) {
+      const nextTitle = existingChat.title === 'New chat' && turns.length === 0 ? titleFromQuestion(question) : existingChat.title;
+      q.run('UPDATE chats SET title = ?, updated_at = ? WHERE id = ?', nextTitle, now + 1, existingChat.id);
+      chat = { ...existingChat, title: nextTitle, updated_at: now + 1 };
+    } else {
+      chat = {
+        id: newId('chat'),
+        user_id: req.user!.id,
+        document_id: doc.id,
+        title: titleFromQuestion(question),
+        created_at: now,
+        updated_at: now + 1,
+      };
+      q.run(
+        'INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        chat.id, chat.user_id, chat.document_id, chat.title, chat.created_at, chat.updated_at
+      );
+    }
+
+    const userMsg: MessageRow = { id: newId('msg'), user_id: req.user!.id, document_id: doc.id, chat_id: chat.id, role: 'user', text: question.trim(), meta: '{}', created_at: now };
+    const botMsg: MessageRow = { id: newId('msg'), user_id: req.user!.id, document_id: doc.id, chat_id: chat.id, role: 'assistant', text: rich.answer, meta: JSON.stringify(meta), created_at: now + 1 };
     for (const m of [userMsg, botMsg]) {
       q.run(
-        'INSERT INTO messages (id, user_id, document_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        m.id, m.user_id, m.document_id, m.role, m.text, m.meta, m.created_at
+        'INSERT INTO messages (id, user_id, document_id, chat_id, role, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        m.id, m.user_id, m.document_id, m.chat_id, m.role, m.text, m.meta, m.created_at
       );
     }
     markOpened(req.user!, doc);
+    const messageCount = q.get<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'user'", chat.id)!.n;
 
-    res.json({ userMessage: publicMessage(userMsg), assistantMessage: publicMessage(botMsg) });
+    res.json({ chat: publicChat(chat, messageCount), userMessage: publicMessage(userMsg), assistantMessage: publicMessage(botMsg) });
   } catch (err) {
     sendError(res, err, 'Could not answer the question.');
   }
@@ -721,7 +867,14 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
 
 if (process.env.NODE_ENV !== 'production') {
   const { createServer } = await import('vite');
-  const vite = await createServer({ server: { middlewareMode: true }, appType: 'spa' });
+  const vite = await createServer({
+    server: {
+      middlewareMode: true,
+      hmr: false,
+      watch: null,
+    },
+    appType: 'spa',
+  });
   app.use(vite.middlewares);
 } else {
   app.use(express.static(path.resolve(__dirname, 'dist')));
@@ -755,8 +908,26 @@ async function prepareFigures() {
 }
 void prepareFigures();
 
-app.listen(port, '0.0.0.0', () => {
-  console.log(`NeuroQuery AI server listening on http://localhost:${port}`);
-  console.log(`Data directory: ${DATA_DIR}  ·  Groq models: ${MODELS.join(', ')}`);
-  if (!hasApiKey()) console.warn('GROQ_API_KEY is not set: documents will load, but questions cannot be answered.');
-});
+const listenPort = (preferredPort: number, attemptsRemaining = 10) => {
+  const server = app.listen(preferredPort, '0.0.0.0');
+
+  server.once('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE' && attemptsRemaining > 0) {
+      const nextPort = preferredPort + 1;
+      console.warn(`Port ${preferredPort} is already in use; trying port ${nextPort}.`);
+      listenPort(nextPort, attemptsRemaining - 1);
+      return;
+    }
+
+    console.error(`Failed to start the NeuroQuery server: ${err.message}`);
+    process.exitCode = 1;
+  });
+
+  server.once('listening', () => {
+    console.log(`NeuroQuery AI server listening on http://localhost:${preferredPort}`);
+    console.log(`Data directory: ${DATA_DIR}  ·  Groq models: ${MODELS.join(', ')}`);
+    if (!hasApiKey()) console.warn('GROQ_API_KEY is not set: documents will load, but questions cannot be answered.');
+  });
+};
+
+listenPort(port);

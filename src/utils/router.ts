@@ -16,18 +16,25 @@ export const ADMIN_VIEWS: View[] = ['admin', 'admin-users', 'admin-documents', '
 export interface Route {
   view: View;
   docId?: string;
+  chatId?: string;
 }
 
 const VIEWS: View[] = ['dashboard', 'chat', 'documents', 'library', 'history', 'profile', ...ADMIN_VIEWS];
 
 function parse(hash: string): Route {
-  const [, view, id] = hash.replace(/^#/, '').split('/');
+  const [, view, id, chatId] = hash.replace(/^#/, '').split('/');
   if (!VIEWS.includes(view as View)) return { view: 'dashboard' };
-  return { view: view as View, docId: view === 'chat' && id ? decodeURIComponent(id) : undefined };
+  return {
+    view: view as View,
+    docId: view === 'chat' && id ? decodeURIComponent(id) : undefined,
+    chatId: view === 'chat' && chatId ? decodeURIComponent(chatId) : undefined,
+  };
 }
 
 export function routeHref(route: Route): string {
-  return `#/${route.view}${route.docId ? `/${encodeURIComponent(route.docId)}` : ''}`;
+  const docPart = route.docId ? `/${encodeURIComponent(route.docId)}` : '';
+  const chatPart = route.docId && route.chatId ? `/${encodeURIComponent(route.chatId)}` : '';
+  return `#/${route.view}${docPart}${chatPart}`;
 }
 
 /** Minimal hash router: the URL reflects the current page, so refresh / back / forward work. */

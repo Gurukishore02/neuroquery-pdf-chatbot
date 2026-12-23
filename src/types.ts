@@ -14,6 +14,15 @@ export interface DocumentInfo {
   figures?: DocumentFigure[];
 }
 
+export interface ChatSummary {
+  id: string;
+  documentId: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -134,6 +143,7 @@ export interface HistoryItem {
   id: string;
   question: string;
   documentId: string;
+  chatId?: string;
   documentName: string;
   isSample: boolean;
   timestamp: number;

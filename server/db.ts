@@ -50,11 +50,23 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, last_opened_at DESC);
 
+  -- Saved chat threads per (user, document). Each document can have multiple independent chats.
+  CREATE TABLE IF NOT EXISTS chats (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL,
+    title       TEXT NOT NULL DEFAULT 'New chat',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_chats_doc ON chats(user_id, document_id, updated_at DESC);
+
   -- Chat messages; document_id is either an uploaded document id or a sample id.
   CREATE TABLE IF NOT EXISTS messages (
     id          TEXT PRIMARY KEY,
     user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     document_id TEXT NOT NULL,
+    chat_id     TEXT REFERENCES chats(id) ON DELETE CASCADE,
     role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     text        TEXT NOT NULL,
     meta        TEXT NOT NULL DEFAULT '{}',
@@ -81,6 +93,42 @@ addColumnIfMissing('users', 'role', "TEXT NOT NULL DEFAULT 'user'");
 addColumnIfMissing('users', 'disabled', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('users', 'last_active_at', 'INTEGER');
 addColumnIfMissing('documents', 'source_type', "TEXT NOT NULL DEFAULT 'pdf'");
+addColumnIfMissing('messages', 'chat_id', 'TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, created_at)');
+
+export function titleFromQuestion(text: string): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'New chat';
+  return cleaned.length > 60 ? `${cleaned.slice(0, 59).trimEnd()}…` : cleaned;
+}
+
+// Backfill legacy messages (created before multi-chat support) into one saved chat per (user, document).
+const legacyGroups = db
+  .prepare(
+    `SELECT user_id, document_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at
+     FROM messages WHERE chat_id IS NULL GROUP BY user_id, document_id`
+  )
+  .all() as { user_id: string; document_id: string; first_at: number; last_at: number }[];
+for (const g of legacyGroups) {
+  const firstUser = db
+    .prepare("SELECT text FROM messages WHERE user_id = ? AND document_id = ? AND chat_id IS NULL AND role = 'user' ORDER BY created_at LIMIT 1")
+    .get(g.user_id, g.document_id) as { text: string } | undefined;
+  const chatId = newId('chat');
+  const title = firstUser ? titleFromQuestion(firstUser.text) : 'New chat';
+  db.prepare('INSERT INTO chats (id, user_id, document_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+    chatId,
+    g.user_id,
+    g.document_id,
+    title,
+    g.first_at,
+    g.last_at
+  );
+  db.prepare('UPDATE messages SET chat_id = ? WHERE user_id = ? AND document_id = ? AND chat_id IS NULL').run(
+    chatId,
+    g.user_id,
+    g.document_id
+  );
+}
 
 // Housekeeping: drop expired sessions on startup.
 db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
@@ -118,10 +166,20 @@ export interface DocumentRow {
   source_type: 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'image';
 }
 
+export interface ChatRow {
+  id: string;
+  user_id: string;
+  document_id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface MessageRow {
   id: string;
   user_id: string;
   document_id: string;
+  chat_id: string | null;
   role: 'user' | 'assistant';
   text: string;
   meta: string;
@@ -144,6 +202,17 @@ export function publicDocument(d: DocumentRow) {
     lastOpenedAt: d.last_opened_at,
     sourceType: d.source_type ?? 'pdf',
     isSample: false,
+  };
+}
+
+export function publicChat(c: ChatRow, messageCount = 0) {
+  return {
+    id: c.id,
+    documentId: c.document_id,
+    title: c.title,
+    createdAt: c.created_at,
+    updatedAt: c.updated_at,
+    messageCount,
   };
 }
 
