@@ -34,6 +34,22 @@ export function findVoiceLanguage(code: string): VoiceLanguage {
   return VOICE_LANGUAGES.find((l) => l.code === code) ?? VOICE_LANGUAGES[0];
 }
 
+/**
+ * Matches a language returned by Groq Whisper (e.g. "telugu", "english", "te", "hi")
+ * to our VoiceLanguage entry so answers and TTS match the detected spoken language.
+ */
+export function matchWhisperLanguage(raw?: string): VoiceLanguage | undefined {
+  if (!raw) return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return undefined;
+  if (norm === 'en' || norm === 'english') return VOICE_LANGUAGES.find((l) => l.code === 'en-IN') ?? VOICE_LANGUAGES.find((l) => l.code === 'en-US');
+  return VOICE_LANGUAGES.find((l) => {
+    if (l.code === 'auto') return false;
+    const base = l.code.split('-')[0].toLowerCase();
+    return norm === base || norm === l.code.toLowerCase() || norm === l.label.toLowerCase() || l.label.toLowerCase().startsWith(`${norm} `);
+  });
+}
+
 /** Detects a BCP-47 locale from Unicode script runs inside text (used when voice language is "auto"). */
 export function detectSpeechLang(text: string, preferred: string): string {
   if (preferred && preferred !== 'auto') return preferred;

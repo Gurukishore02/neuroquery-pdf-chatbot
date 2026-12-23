@@ -31,7 +31,7 @@ interface ChatViewProps {
   citation: Citation | null;
   isPdfOpen: boolean;
   mobileView: 'chat' | 'pdf';
-  onAsk: (question: string) => void;
+  onAsk: (question: string, languageOverride?: string) => void;
   onRetry: (message: ChatMessage) => void;
   onStop: () => void;
   onCite: (page: number, excerpt?: string, box?: FigureBox) => void;

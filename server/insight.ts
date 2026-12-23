@@ -446,8 +446,14 @@ export async function transcribeAudio(input: {
   const ext = AUDIO_EXT[baseMime] ?? 'webm';
   const lang = input.language && /^[a-z]{2}$/i.test(input.language) ? input.language.toLowerCase() : undefined;
 
+  // Auto-detect performs better with whisper-large-v3 first; explicit language uses faster turbo first.
+  const modelsToTry =
+    !lang && WHISPER_MODELS.includes('whisper-large-v3')
+      ? ['whisper-large-v3', ...WHISPER_MODELS.filter((m) => m !== 'whisper-large-v3')]
+      : WHISPER_MODELS;
+
   let lastErr: any;
-  for (const model of WHISPER_MODELS) {
+  for (const model of modelsToTry) {
     const form = new FormData();
     form.append('file', new Blob([new Uint8Array(input.audio)], { type: baseMime || 'audio/webm' }), `speech.${ext}`);
     form.append('model', model);

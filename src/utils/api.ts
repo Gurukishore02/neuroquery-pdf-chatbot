@@ -107,8 +107,8 @@ export const api = {
     request<{ text: string; language?: string }>('/api/audio/transcribe', send('POST', { audioBase64, mimeType, language })),
 
   // Chat
-  ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal) => {
-    const lang = findVoiceLanguage(getVoiceLang());
+  ask: (documentId: string, question: string, chatId?: string | null, signal?: AbortSignal, languageOverride?: string) => {
+    const lang = findVoiceLanguage(languageOverride || getVoiceLang());
     return request<{ chat: ChatSummary; userMessage: ChatMessage; assistantMessage: ChatMessage }>(
       '/api/chat',
       send(

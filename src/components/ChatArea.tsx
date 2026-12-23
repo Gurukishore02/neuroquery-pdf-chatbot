@@ -39,7 +39,7 @@ interface ChatAreaProps {
   isAsking: boolean;
   isBooting: boolean;
   health: HealthStatus | null;
-  onAsk: (question: string) => void;
+  onAsk: (question: string, languageOverride?: string) => void;
   onRetry: (message: ChatMessage) => void;
   onStop: () => void;
   onCite: (page: number, excerpt?: string, box?: FigureBox) => void;
@@ -66,11 +66,15 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [voiceEngine, setVoiceEngine] = useState<'browser' | 'whisper' | null>(null);
   const [voiceMode, setVoiceMode] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const [detectedLangLabel, setDetectedLangLabel] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const sttRef = useRef<SttController | null>(null);
+  const startingRef = useRef(false);
+  const baseInputRef = useRef('');
+  const detectedLangRef = useRef<string | undefined>(undefined);
   const voiceModeRef = useRef(false);
   const voiceLangRef = useRef(voiceLang);
   const wasAskingRef = useRef(false);
@@ -92,6 +96,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   }, [doc]);
 
   const stopAllVoice = () => {
+    startingRef.current = false;
     sttRef.current?.cancel();
     sttRef.current = null;
     stopSpeaking();
@@ -106,11 +111,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const changeVoiceLang = (code: string) => {
     setVoiceLangState(code);
     setVoiceLang(code);
+    detectedLangRef.current = undefined;
+    setDetectedLangLabel(null);
     setVoiceNotice(null);
   };
 
-  const speakMessage = (m: ChatMessage, loopAfter = false) => {
-    if (speakingMsgId === m.id) {
+  const speakMessage = (m: ChatMessage, loopAfter = false, langOverride?: string) => {
+    if (speakingMsgId === m.id && !loopAfter) {
       stopSpeaking();
       setSpeakingMsgId(null);
       setVoiceState('idle');
@@ -120,7 +127,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     sttRef.current = null;
     setVoiceNotice(null);
     const fullText = [m.text, m.example ? `Example: ${m.example}` : ''].filter(Boolean).join('. ');
-    const { lang, matchedVoice } = speakText(fullText, voiceLangRef.current, {
+    const preferred = langOverride || voiceLangRef.current;
+    const { lang, matchedVoice } = speakText(fullText, preferred, {
       onStart: () => {
         setSpeakingMsgId(m.id);
         setVoiceState('speaking');
@@ -131,7 +139,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         if (loopAfter && voiceModeRef.current && docRef.current) {
           setTimeout(() => {
             if (voiceModeRef.current && docRef.current) void beginListening(true);
-          }, 300);
+          }, 350);
         }
       },
       onError: (msg) => setVoiceNotice(msg),
@@ -142,24 +150,41 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const beginListening = async (autoSend = false) => {
-    if (!docRef.current) return;
+    // Lock prevents double-clicks / async getUserMedia races from starting two recorders at once.
+    if (!docRef.current || startingRef.current || sttRef.current) return;
+    startingRef.current = true;
     stopSpeaking();
     setSpeakingMsgId(null);
     setVoiceNotice(null);
+    baseInputRef.current = autoSend ? '' : input.trim();
     let gotResult = false;
     try {
       const ctrl = await startStt(voiceLangRef.current, {
-        onInterim: (text) => setInput(text),
+        onInterim: (text) => {
+          if (autoSend || voiceModeRef.current) return; // keep chat box clean during hands-free Voice Mode
+          const base = baseInputRef.current;
+          setInput(base ? `${base} ${text}` : text);
+        },
         onTranscribing: () => setVoiceState('transcribing'),
-        onResult: (text) => {
+        onResult: (text, detectedLang) => {
+          if (gotResult) return;
           gotResult = true;
           const cleaned = text.trim();
           if (!cleaned) return;
+          if (detectedLang && voiceLangRef.current === 'auto') {
+            detectedLangRef.current = detectedLang;
+            setDetectedLangLabel(findVoiceLanguage(detectedLang).nativeLabel);
+          } else {
+            detectedLangRef.current = undefined;
+            setDetectedLangLabel(null);
+          }
           if (autoSend || voiceModeRef.current) {
             setInput('');
-            onAskRef.current(cleaned);
+            onAskRef.current(cleaned, detectedLang);
           } else {
-            setInput((prev) => (prev ? `${prev.trim()} ${cleaned}` : cleaned));
+            // Replace using snapshot taken before mic started (never append onto interim text!).
+            const base = baseInputRef.current;
+            setInput(base ? `${base} ${cleaned}` : cleaned);
             textareaRef.current?.focus();
           }
         },
@@ -171,18 +196,27 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         },
         onEnd: () => {
           sttRef.current = null;
+          startingRef.current = false;
           setVoiceEngine(null);
           setVoiceState((s) => (s === 'speaking' ? s : 'idle'));
         },
       });
+      if (!startingRef.current) {
+        // User stopped/cancelled while waiting for mic permission.
+        ctrl.cancel();
+        return;
+      }
       sttRef.current = ctrl;
       setVoiceEngine(ctrl.engine);
       setVoiceState('listening');
     } catch (err: any) {
+      startingRef.current = false;
       setVoiceNotice(err?.message || 'Could not start voice input.');
       setVoiceState('idle');
       setVoiceEngine(null);
       if (voiceModeRef.current) setVoiceMode(false);
+    } finally {
+      if (!sttRef.current) startingRef.current = false;
     }
   };
 
@@ -197,7 +231,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       setVoiceState('idle');
       return;
     }
-    if (voiceState === 'idle' && !isAsking) {
+    if (voiceState === 'idle' && !isAsking && !startingRef.current) {
       void beginListening(voiceMode);
     }
   };
@@ -210,7 +244,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
     setVoiceMode(true);
     voiceModeRef.current = true;
-    if (!isAsking) void beginListening(true);
+    if (!isAsking && !startingRef.current) void beginListening(true);
   };
 
   // In Voice Mode (STS), automatically read each new assistant answer aloud and loop back to listening.
@@ -221,7 +255,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     const last = messages[messages.length - 1];
     if (last && last.role === 'assistant' && !last.isError && last.id !== lastSpokenIdRef.current) {
       lastSpokenIdRef.current = last.id;
-      speakMessage(last, true);
+      speakMessage(last, true, detectedLangRef.current);
     } else if (last?.isError) {
       setVoiceMode(false);
     }
@@ -256,8 +290,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     e?.preventDefault();
     const q = input.trim();
     if (!q || !doc || isAsking) return;
+    const langOverride = detectedLangRef.current;
+    detectedLangRef.current = undefined;
+    setDetectedLangLabel(null);
     setInput('');
-    onAsk(q);
+    onAsk(q, langOverride);
   };
 
   const missingKey = health?.reachable && !health.hasApiKey;
@@ -331,12 +368,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               />
               <span className="flex-1 truncate">
                 {voiceState === 'listening'
-                  ? `Listening (${findVoiceLanguage(voiceLang).nativeLabel})${voiceEngine === 'whisper' ? ' — click mic when done' : '…'}`
+                  ? `Listening (${findVoiceLanguage(voiceLang).nativeLabel})${voiceEngine === 'whisper' ? ' — auto-stops on silence' : '…'}`
                   : voiceState === 'transcribing'
-                  ? 'Transcribing speech with Whisper…'
+                  ? 'Detecting language & transcribing…'
                   : voiceState === 'speaking'
-                  ? 'Speaking answer aloud…'
-                  : 'Voice mode active — waiting for answer…'}
+                  ? `Speaking answer aloud${detectedLangLabel ? ` (${detectedLangLabel})` : ''}…`
+                  : `Voice mode active${detectedLangLabel ? ` · ${detectedLangLabel}` : ''} — waiting for answer…`}
               </span>
               <button
                 type="button"
@@ -396,6 +433,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 ))}
               </select>
             </label>
+
+            {detectedLangLabel && voiceLang === 'auto' && (
+              <span className="badge" title="Last language detected from your speech">
+                {detectedLangLabel}
+              </span>
+            )}
 
             <button
               type="button"

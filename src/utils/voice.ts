@@ -1,10 +1,12 @@
 /**
  * Multilingual voice engine:
- *   - TTS (Text-to-Speech): browser window.speechSynthesis (100% free & unlimited, sentence-chunked).
+ *   - TTS (Text-to-Speech): browser window.speechSynthesis (100% free & unlimited, sentence-chunked,
+ *     with per-utterance double-fire guard).
  *   - STT (Speech-to-Text): browser SpeechRecognition when supported for a selected language (zero quota),
- *     or MediaRecorder -> /api/audio/transcribe (Groq Whisper, works in every browser & auto-detects language).
+ *     or MediaRecorder + silence auto-stop (VAD) -> /api/audio/transcribe (Groq Whisper, works in every browser
+ *     and returns the detected spoken language!).
  */
-import { detectSpeechLang } from './languages.ts';
+import { detectSpeechLang, matchWhisperLanguage } from './languages.ts';
 import { api } from './api.ts';
 import { stripDataUrl } from './formatters.ts';
 
@@ -95,6 +97,7 @@ export function speakText(
     opts.onError?.('Text-to-speech is not supported in this browser.');
     return { lang: preferredLang, matchedVoice: false };
   }
+  const wasBusy = window.speechSynthesis.speaking || window.speechSynthesis.pending;
   stopSpeaking();
   const session = speechSession;
   const lang = detectSpeechLang(text, preferredLang);
@@ -108,27 +111,44 @@ export function speakText(
   opts.onStart?.();
 
   let index = 0;
+  let ended = false;
+  const finish = () => {
+    if (ended || session !== speechSession) return;
+    ended = true;
+    opts.onEnd?.();
+  };
+
   const speakNext = () => {
-    if (session !== speechSession) return;
+    if (ended || session !== speechSession) return;
     if (index >= chunks.length) {
-      opts.onEnd?.();
+      finish();
       return;
     }
     const utt = new SpeechSynthesisUtterance(chunks[index++]);
     utt.lang = voice?.lang || lang;
     if (voice) utt.voice = voice;
     utt.rate = 1;
-    utt.onend = () => speakNext();
+    let advanced = false;
+    const advance = () => {
+      if (advanced || session !== speechSession) return;
+      advanced = true;
+      speakNext();
+    };
+    utt.onend = advance;
     utt.onerror = (e) => {
-      if (session !== speechSession) return;
+      if (advanced || session !== speechSession) return;
+      advanced = true;
       if (e.error === 'interrupted' || e.error === 'canceled') return;
       opts.onError?.(`Could not play speech (${e.error || 'audio error'}).`);
-      opts.onEnd?.();
+      finish();
     };
     window.speechSynthesis.speak(utt);
   };
 
-  speakNext();
+  // Chromium can glitch or double-fire if speak() runs synchronously right after cancel().
+  if (wasBusy) setTimeout(speakNext, 40);
+  else speakNext();
+
   return { lang, matchedVoice: Boolean(voice) || lang.startsWith('en') };
 }
 
@@ -170,7 +190,8 @@ export interface SttController {
 export interface SttCallbacks {
   onInterim?: (text: string) => void;
   onTranscribing?: () => void;
-  onResult: (text: string) => void;
+  /** `detectedLang` is the matched BCP-47 code (e.g. "te-IN") when Whisper auto-detects the language. */
+  onResult: (text: string, detectedLang?: string) => void;
   onError: (message: string) => void;
   onEnd?: () => void;
 }
@@ -192,7 +213,10 @@ function preferredRecorderMime(): string {
   return '';
 }
 
-/** Records via microphone and transcribes using Groq Whisper (/api/audio/transcribe). Works in all browsers. */
+/**
+ * Records via microphone (with automatic silence-detection stop) and transcribes via Groq Whisper
+ * (/api/audio/transcribe). Works in all browsers and returns the detected spoken language.
+ */
 export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promise<SttController> {
   if (!hasMediaRecorder()) {
     throw new Error('Microphone recording is not available in this browser.');
@@ -212,22 +236,100 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
   const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
   const chunks: BlobPart[] = [];
   let cancelled = false;
+  let stopped = false;
 
-  const cleanupStream = () => stream.getTracks().forEach((t) => t.stop());
+  // Optional silence-detection (VAD) so auto-detect / Voice Mode stops automatically when you finish speaking.
+  let audioCtx: AudioContext | null = null;
+  let vadTimer: ReturnType<typeof setInterval> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const stopVad = () => {
+    if (vadTimer) (clearInterval(vadTimer), (vadTimer = null));
+    if (maxTimer) (clearTimeout(maxTimer), (maxTimer = null));
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+  };
+
+  const cleanupStream = () => {
+    stopVad();
+    stream.getTracks().forEach((t) => t.stop());
+  };
+
+  const safeStop = () => {
+    if (stopped) return;
+    stopped = true;
+    stopVad();
+    if (recorder.state === 'recording') {
+      try {
+        recorder.stop();
+      } catch {
+        cleanupStream();
+      }
+    } else {
+      cleanupStream();
+    }
+  };
+
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (AudioCtx) {
+      audioCtx = new AudioCtx();
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      let heardSpeech = false;
+      let silenceMs = 0;
+      let startedAt = Date.now();
+      const SPEECH_THRESHOLD = 0.025;
+      const SILENCE_STOP_MS = 1800;
+
+      vadTimer = setInterval(() => {
+        if (cancelled || stopped || recorder.state !== 'recording') return;
+        analyser.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / buf.length);
+        if (rms > SPEECH_THRESHOLD) {
+          heardSpeech = true;
+          silenceMs = 0;
+        } else if (heardSpeech) {
+          silenceMs += 150;
+          if (silenceMs >= SILENCE_STOP_MS) safeStop();
+        } else if (Date.now() - startedAt > 10_000) {
+          // Nobody spoke for 10 seconds -> stop cleanly.
+          safeStop();
+        }
+      }, 150);
+    }
+  } catch {
+    /* VAD unavailable: manual Stop button still works */
+  }
+
+  maxTimer = setTimeout(safeStop, 30_000);
 
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) chunks.push(e.data);
   };
 
+  let handledStop = false;
   recorder.onstop = async () => {
+    if (handledStop) return;
+    handledStop = true;
     cleanupStream();
     if (cancelled) {
       cb.onEnd?.();
       return;
     }
     const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
-    if (blob.size < 200) {
-      cb.onError('No audio was captured. Try speaking a bit longer.');
+    if (blob.size < 400) {
+      cb.onError('No audio was captured. Try speaking a bit closer to the microphone.');
       cb.onEnd?.();
       return;
     }
@@ -236,7 +338,8 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
       const base64 = await blobToBase64(blob);
       const res = await api.transcribeAudio(base64, blob.type || 'audio/webm', langCode);
       if (cancelled) return;
-      if (res.text) cb.onResult(res.text);
+      const detected = matchWhisperLanguage(res.language)?.code;
+      if (res.text) cb.onResult(res.text, detected);
       else cb.onError('Could not hear any clear speech. Please try again.');
     } catch (err: any) {
       if (!cancelled) cb.onError(err?.message || 'Speech transcription failed.');
@@ -249,13 +352,10 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
 
   return {
     engine: 'whisper',
-    stop: () => {
-      if (recorder.state === 'recording') recorder.stop();
-    },
+    stop: safeStop,
     cancel: () => {
       cancelled = true;
-      if (recorder.state === 'recording') recorder.stop();
-      else cleanupStream();
+      safeStop();
     },
   };
 }
@@ -263,12 +363,11 @@ export async function startWhisperStt(langCode: string, cb: SttCallbacks): Promi
 /**
  * Starts multilingual Speech-to-Text:
  *  - Uses zero-quota Browser SpeechRecognition when a specific language is selected and supported.
- *  - Uses Groq Whisper (all browsers, best auto-language detection) when language is "auto"
+ *  - Uses Groq Whisper (all browsers, best auto-language detection + silence auto-stop) when language is "auto"
  *    or if Browser SpeechRecognition is unavailable.
  */
 export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttController> {
   const Ctor = getSpeechRecognitionCtor();
-  // Auto-detect works far better on Groq Whisper; explicit language can use free unlimited browser STT.
   if (Ctor && langCode !== 'auto') {
     const rec = new Ctor();
     rec.lang = langCode;
@@ -276,8 +375,10 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
     rec.interimResults = true;
 
     let finalText = '';
+    let latestInterim = '';
     let cancelled = false;
     let emitted = false;
+    let ended = false;
 
     rec.onresult = (e: any) => {
       if (cancelled) return;
@@ -289,7 +390,8 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
         else interim += piece;
       }
       finalText = finalBuf.trim();
-      cb.onInterim?.((finalBuf + interim).trim());
+      latestInterim = (finalBuf + interim).trim();
+      cb.onInterim?.(latestInterim);
     };
 
     rec.onerror = (e: any) => {
@@ -305,9 +407,12 @@ export async function startStt(langCode: string, cb: SttCallbacks): Promise<SttC
     };
 
     rec.onend = () => {
-      if (!cancelled && finalText && !emitted) {
+      if (ended) return;
+      ended = true;
+      const text = (finalText || latestInterim).trim();
+      if (!cancelled && text && !emitted) {
         emitted = true;
-        cb.onResult(finalText);
+        cb.onResult(text, langCode);
       }
       cb.onEnd?.();
     };

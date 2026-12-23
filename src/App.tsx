@@ -234,7 +234,7 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
     }
   };
 
-  const ask = async (raw: string, retryOf?: ChatMessage) => {
+  const ask = async (raw: string, retryOf?: ChatMessage, languageOverride?: string) => {
     const question = raw.trim();
     if (!question || !doc || isAsking) return;
     const docId = doc.id;
@@ -258,7 +258,7 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
     chatAbort.current = controller;
     const targetChatId = activeChatId;
     try {
-      const { chat, userMessage, assistantMessage } = await api.ask(docId, question, targetChatId, controller.signal);
+      const { chat, userMessage, assistantMessage } = await api.ask(docId, question, targetChatId, controller.signal, languageOverride);
       setActiveChatId(chat.id);
       setChats((prev) => [chat, ...prev.filter((c) => c.id !== chat.id)]);
       setMessages((prev) => [...prev.map((m) => (m.id === pending.id ? userMessage : m)), assistantMessage]);
@@ -384,7 +384,7 @@ function Workspace({ user, onUserChange, onSignedOut, theme, onToggleTheme }: Wo
           citation={citation}
           isPdfOpen={isPdfOpen}
           mobileView={mobileView}
-          onAsk={(q) => ask(q)}
+          onAsk={(q, lang) => ask(q, undefined, lang)}
           onRetry={(m) => m.retryQuestion && ask(m.retryQuestion, m)}
           onStop={stopAsking}
           onCite={jumpToPage}
