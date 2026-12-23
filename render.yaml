@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: neuroquery-pdf-chatbot
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: GROQ_API_KEY
+        sync: false
+      # To keep accounts and uploaded PDFs across restarts (requires a paid Starter plan + Disk):
+      # 1. Change plan above to `starter`
+      # 2. Uncomment the disk block and DATA_DIR below:
+      # - key: DATA_DIR
+      #   value: /var/data
+    # disk:
+    #   name: neuroquery-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
