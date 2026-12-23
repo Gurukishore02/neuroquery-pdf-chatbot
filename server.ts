@@ -26,6 +26,7 @@ if (process.argv.includes('--seed') || process.env.SEED_DEMO === 'true') {
 }
 const figs = await import('./server/figureStore.ts');
 const insight = await import('./server/insight.ts');
+const gemini = await import('./server/gemini.ts');
 const { computeAccuracy } = await import('./server/accuracy.ts');
 const { buildChatPdf } = await import('./server/exportPdf.ts');
 const { convertToPdf } = await import('./server/convert.ts');
@@ -205,7 +206,14 @@ function sendError(res: express.Response, err: any, fallback = 'Unexpected serve
 // Public routes
 // ---------------------------------------------------------------------------
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', provider: 'groq', hasApiKey: hasApiKey(), models: MODELS });
+  res.json({
+    status: 'ok',
+    provider: 'groq',
+    hasApiKey: hasApiKey(),
+    hasGeminiKey: gemini.hasGeminiKey(),
+    sttProvider: gemini.hasGeminiKey() ? 'gemini' : 'groq-whisper',
+    models: MODELS,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -776,7 +784,7 @@ app.delete('/api/chats/:chatId', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Voice: Multilingual Speech-to-Text (Groq Whisper)
+// Voice: Multilingual Speech-to-Text (Gemini primary, Groq Whisper fallback)
 // ---------------------------------------------------------------------------
 app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
   try {
@@ -796,15 +804,37 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
     }
     const safeMime = typeof mimeType === 'string' && mimeType.startsWith('audio/') ? mimeType : 'audio/webm';
     const langCode = typeof language === 'string' ? language.trim().slice(0, 12) : undefined;
-    const whisperLang = langCode && langCode !== 'auto' ? langCode.split('-')[0].toLowerCase() : undefined;
-    const result = await insight.transcribeAudio({ audio, mimeType: safeMime, language: whisperLang });
+    const shortLang = langCode && langCode !== 'auto' ? langCode.split('-')[0].toLowerCase() : undefined;
+    const doc = typeof documentId === 'string' ? resolveDocument(req.user!, documentId) : undefined;
+    const docCtx = doc ? `${doc.name.replace(/\.pdf$/i, '')}\n${doc.summary || ''}`.trim() : undefined;
 
-    // Best-effort cleanup of phonetic STT errors using the open document's title & summary.
+    // 1. Primary: Gemini native multimodal audio (best for auto-detect & Telugu/Hindi/English code-mixing).
+    if (gemini.hasGeminiKey()) {
+      try {
+        const gRes = await gemini.transcribeWithGemini({
+          audio,
+          mimeType: safeMime,
+          language: shortLang ?? 'auto',
+          documentContext: docCtx,
+        });
+        res.json({
+          text: gRes.text,
+          language: gRes.language,
+          confidence: gRes.confidence,
+          provider: gRes.provider,
+        });
+        return;
+      } catch (err: any) {
+        console.warn('[transcribe:gemini] failed, falling back to Groq Whisper:', err?.message);
+        if (!hasApiKey()) throw err;
+      }
+    }
+
+    // 2. Fallback: Groq Whisper + document-aware transcript cleanup.
+    const result = await insight.transcribeAudio({ audio, mimeType: safeMime, language: shortLang });
     let finalText = result.text;
     let finalLang = result.language;
     if (finalText) {
-      const doc = typeof documentId === 'string' ? resolveDocument(req.user!, documentId) : undefined;
-      const docCtx = doc ? `${doc.name.replace(/\.pdf$/i, '')}\n${doc.summary || ''}`.trim() : undefined;
       const refined = await insight.refineTranscript({ text: finalText, whisperLanguage: finalLang, documentContext: docCtx });
       if (refined.text !== finalText) {
         console.log(`[transcribe] refined="${refined.text.slice(0, 80)}" lang=${refined.language ?? 'none'}`);
@@ -813,7 +843,7 @@ app.post('/api/audio/transcribe', voiceLimiter, jsonVoice, async (req, res) => {
       finalLang = refined.language;
     }
 
-    res.json({ text: finalText, language: finalLang, confidence: result.confidence });
+    res.json({ text: finalText, language: finalLang, confidence: result.confidence, provider: 'groq-whisper' });
   } catch (err) {
     sendError(res, err, 'Could not transcribe the audio.');
   }
