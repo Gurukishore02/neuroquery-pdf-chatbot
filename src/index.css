@@ -6,24 +6,34 @@
 @theme {
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 
-  /* Neutral greys (Tailwind zinc), with a softened darkest shade for dark mode surfaces. */
-  --color-zinc-950: #111113;
+  /* Unique Sapphire & Midnight Navy neutral scale (replaces flat ChatGPT black/grey). */
+  --color-zinc-50: #f3f7ff;
+  --color-zinc-100: #e8f0fe;
+  --color-zinc-200: #d1def6;
+  --color-zinc-300: #b2c6ea;
+  --color-zinc-400: #7f98c7;
+  --color-zinc-500: #5570a3;
+  --color-zinc-600: #38507d;
+  --color-zinc-700: #243861;
+  --color-zinc-800: #18274a;
+  --color-zinc-900: #0f1a36;
+  --color-zinc-950: #070d1f;
 
-  /* Single restrained accent, used only for primary actions, links, focus and selection. */
-  --color-brand-50: #eff4ff;
-  --color-brand-100: #dbe6fe;
-  --color-brand-200: #bfd2fd;
-  --color-brand-300: #93b3fb;
-  --color-brand-400: #608bf6;
-  --color-brand-500: #3d68ee;
-  --color-brand-600: #2b52d9;
-  --color-brand-700: #2442b5;
-  --color-brand-800: #233a92;
-  --color-brand-900: #223474;
-  --color-brand-950: #192147;
+  /* Vibrant Ocean Sapphire / Electric Blue brand ramp. */
+  --color-brand-50: #eff6ff;
+  --color-brand-100: #dbeafe;
+  --color-brand-200: #bfdbfe;
+  --color-brand-300: #93c5fd;
+  --color-brand-400: #38bdf8;
+  --color-brand-500: #2563eb;
+  --color-brand-600: #1d4ed8;
+  --color-brand-700: #1e40af;
+  --color-brand-800: #1e3a8a;
+  --color-brand-900: #172554;
+  --color-brand-950: #0b1638;
 
-  --animate-fade-in: fade-in 0.2s ease-out both;
-  --animate-rise: fade-in 0.2s ease-out both;
+  --animate-fade-in: fade-in 0.22s ease-out both;
+  --animate-rise: fade-in 0.24s ease-out both;
   --animate-pulse-soft: pulse-soft 1.4s ease-in-out infinite;
 
   @keyframes fade-in {
@@ -31,7 +41,7 @@
     to { opacity: 1; }
   }
   @keyframes pulse-soft {
-    0%, 100% { opacity: 0.3; }
+    0%, 100% { opacity: 0.35; }
     50% { opacity: 1; }
   }
 }
@@ -43,47 +53,61 @@
     height: 100%;
   }
   body {
-    @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+    @apply bg-[#f6f9ff] text-zinc-900 antialiased dark:bg-[#070d1f] dark:text-[#edf3ff];
+    background-image:
+      radial-gradient(ellipse 80% 50% at 8% -10%, rgb(37 99 235 / 0.10), transparent 58%),
+      radial-gradient(ellipse 65% 45% at 96% 108%, rgb(6 182 212 / 0.10), transparent 55%);
+    background-attachment: fixed;
     font-feature-settings: "cv11", "ss01";
   }
+  .dark body {
+    background-image:
+      radial-gradient(ellipse 75% 55% at 10% -8%, rgb(37 99 235 / 0.22), transparent 58%),
+      radial-gradient(ellipse 65% 48% at 92% 105%, rgb(6 182 212 / 0.16), transparent 56%);
+  }
   :focus-visible {
-    @apply outline-2 outline-offset-2 outline-brand-500;
+    @apply outline-2 outline-offset-2 outline-blue-500;
   }
   ::selection {
-    @apply bg-brand-100 text-brand-900;
+    @apply bg-blue-200 text-blue-950 dark:bg-blue-500/40 dark:text-white;
   }
 }
 
 @layer components {
   .scroll-thin {
     scrollbar-width: thin;
-    scrollbar-color: rgb(161 161 170 / 0.4) transparent;
+    scrollbar-color: rgb(59 130 246 / 0.35) transparent;
   }
   .icon-btn {
     @apply inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors
-      hover:bg-zinc-100 hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-35
-      dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100;
+      hover:bg-blue-100/80 hover:text-blue-700 disabled:pointer-events-none disabled:opacity-35
+      dark:text-zinc-400 dark:hover:bg-blue-500/15 dark:hover:text-sky-300;
   }
-  /* Buttons */
+  /* Signature Sapphire -> Cyan Gradient Primary Button */
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-md bg-zinc-900 px-3.5 py-2 text-sm font-medium text-white transition-colors
-      hover:bg-zinc-700 disabled:pointer-events-none disabled:opacity-50
-      dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 via-brand-500 to-cyan-500 px-3.5 py-2 text-sm font-medium text-white shadow-sm shadow-blue-600/25 transition-all
+      hover:from-blue-500 hover:via-brand-500 hover:to-cyan-400 hover:shadow-md hover:shadow-blue-600/30 active:scale-[0.99]
+      disabled:pointer-events-none disabled:opacity-50 disabled:shadow-none
+      dark:from-blue-500 dark:via-indigo-500 dark:to-cyan-500 dark:shadow-blue-950/50 dark:hover:from-blue-400 dark:hover:to-cyan-400;
   }
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 transition-colors
-      hover:bg-zinc-50 hover:text-zinc-900 disabled:pointer-events-none disabled:opacity-50
-      dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-blue-200/80 bg-white/90 px-3.5 py-2 text-sm font-medium text-blue-900 transition-colors
+      hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 disabled:pointer-events-none disabled:opacity-50
+      dark:border-blue-900/70 dark:bg-[#0f1a36]/90 dark:text-blue-100 dark:hover:border-blue-700/80 dark:hover:bg-blue-900/40 dark:hover:text-sky-200;
   }
   .input {
-    @apply w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 transition-colors
-      focus:border-zinc-500 focus:ring-2 focus:ring-zinc-900/10 focus:outline-none disabled:bg-zinc-50 disabled:text-zinc-500
-      dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:focus:border-zinc-500 dark:focus:ring-white/10 dark:disabled:bg-zinc-900/50;
+    @apply w-full rounded-lg border border-blue-200/90 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 transition-all
+      focus:border-blue-500 focus:ring-3 focus:ring-blue-500/20 focus:outline-none disabled:bg-zinc-50 disabled:text-zinc-500
+      dark:border-blue-900/80 dark:bg-[#0c152c] dark:text-blue-50 dark:placeholder:text-blue-300/40 dark:focus:border-sky-400 dark:focus:ring-sky-400/20 dark:disabled:bg-zinc-900/50;
   }
-  /* Small neutral label / badge */
+  /* Subtle sapphire pill / badge */
   .badge {
-    @apply inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-[11px] font-medium text-zinc-600
-      dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400;
+    @apply inline-flex items-center gap-1 rounded-md border border-blue-200/80 bg-blue-50/90 px-1.5 py-0.5 text-[11px] font-medium text-blue-700
+      dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-sky-300;
+  }
+  /* Signature gradient brand mark background */
+  .brand-mark {
+    @apply bg-gradient-to-br from-blue-600 via-indigo-600 to-cyan-500 text-white shadow-sm shadow-blue-600/30;
   }
 }
 

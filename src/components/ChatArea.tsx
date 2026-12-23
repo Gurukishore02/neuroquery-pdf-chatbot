@@ -585,10 +585,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   ? 'English letters ON (Tenglish / Hinglish): Telugu/Hindi speech & answers appear in English letters with original meaning'
                   : 'English letters OFF: speech & answers use native script (e.g. తెలుగు / हिन्दी)'
               }
-              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-all ${
                 romanized
-                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
-                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                  ? 'border-blue-600 bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-sm shadow-blue-600/25 dark:border-blue-400/60 dark:from-blue-500 dark:to-cyan-500'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-blue-900/35'
               }`}
             >
               <span>{romanized ? 'Tenglish (abc)' : 'Native script'}</span>
@@ -668,10 +668,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   ? 'Auto-explain ON: every answer is automatically explained aloud in your selected language (click to turn off)'
                   : 'Auto-explain OFF: click Explain on any answer to hear it aloud, or turn this ON for automatic explanations'
               }
-              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-all ${
                 autoExplain
-                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
-                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                  ? 'border-blue-600 bg-gradient-to-r from-blue-600 to-indigo-500 text-white shadow-sm shadow-blue-600/25 dark:border-blue-400/60 dark:from-blue-500 dark:to-indigo-500'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-blue-900/35'
               }`}
             >
               {autoExplain ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5 text-zinc-400" />}
@@ -684,10 +684,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               onClick={toggleVoiceMode}
               aria-pressed={voiceMode}
               title={voiceMode ? 'Stop hands-free speech-to-speech mode' : 'Start hands-free speech-to-speech voice mode'}
-              className={`ml-auto inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors disabled:opacity-40 ${
+              className={`ml-auto inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-all disabled:opacity-40 ${
                 voiceMode
-                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
-                  : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
+                  ? 'border-cyan-500 bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-sm shadow-cyan-500/25 dark:border-cyan-400/70'
+                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-blue-900/35'
               }`}
             >
               <AudioLines className="h-3.5 w-3.5" />
@@ -697,7 +697,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
           <form
             onSubmit={submit}
-            className="flex items-end gap-1.5 rounded-lg border border-zinc-300 bg-white p-1.5 transition-colors focus-within:border-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:focus-within:border-zinc-600"
+            className="flex items-end gap-1.5 rounded-xl border border-blue-200/90 bg-white/95 p-1.5 shadow-sm shadow-blue-900/5 transition-all focus-within:border-blue-500 focus-within:ring-3 focus-within:ring-blue-500/15 dark:border-blue-800/70 dark:bg-[#0f1a36]/95 dark:focus-within:border-sky-400 dark:focus-within:ring-sky-400/15"
           >
             <textarea
               ref={textareaRef}
@@ -755,7 +755,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 disabled={!input.trim() || !doc}
                 aria-label="Send question"
                 title="Send (Enter)"
-                className="mb-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md bg-zinc-900 text-white transition-colors hover:bg-zinc-700 disabled:bg-zinc-100 disabled:text-zinc-400 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300 dark:disabled:bg-zinc-800 dark:disabled:text-zinc-600"
+                className="mb-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-sm shadow-blue-600/25 transition-all hover:from-blue-500 hover:to-cyan-400 disabled:bg-zinc-100 disabled:bg-none disabled:text-zinc-400 disabled:shadow-none dark:disabled:bg-zinc-800 dark:disabled:text-zinc-600"
               >
                 <ArrowUp className="h-4 w-4" />
               </button>
@@ -808,7 +808,7 @@ function EmptyState({ doc, onAsk, disabled }: { doc: DocumentInfo; onAsk: (q: st
 function NoDocument({ onOpenLibrary }: { onOpenLibrary: () => void }) {
   return (
     <div className="my-auto animate-rise py-10 text-center">
-      <div className="mx-auto mb-4 inline-flex h-10 w-10 items-center justify-center rounded-lg border border-zinc-200 text-zinc-500 dark:border-zinc-800">
+      <div className="brand-mark mx-auto mb-4 inline-flex h-12 w-12 items-center justify-center rounded-xl">
         <Upload className="h-5 w-5" />
       </div>
       <h1 className="text-xl font-semibold tracking-tight">Chat with any PDF</h1>
@@ -839,7 +839,7 @@ function BootSkeleton() {
 function UserMessage({ message }: { message: ChatMessage }) {
   return (
     <div className="flex animate-rise justify-end">
-      <p className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-zinc-100 px-3.5 py-2 text-sm leading-6 text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100">
+      <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-tr-sm bg-gradient-to-br from-blue-600 via-brand-600 to-cyan-600 px-4 py-2.5 text-sm leading-6 text-white shadow-sm shadow-blue-600/20">
         {message.text}
       </p>
     </div>
@@ -848,7 +848,7 @@ function UserMessage({ message }: { message: ChatMessage }) {
 
 function Avatar() {
   return (
-    <div className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+    <div className="brand-mark flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg">
       <Sparkles className="h-3.5 w-3.5" />
     </div>
   );
@@ -1000,7 +1000,7 @@ function AssistantMessage({
               key={pg}
               onClick={() => onCite(pg, m.relevantExcerpt)}
               title={`Open page ${pg}`}
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-0.5 text-xs font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
+              className="inline-flex items-center gap-1 rounded-md border border-blue-200/80 bg-blue-50/80 px-2 py-0.5 text-xs font-medium text-blue-700 transition-colors hover:border-blue-400 hover:bg-blue-100 dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-sky-300 dark:hover:bg-blue-900/60"
             >
               <FileText className="h-3 w-3" /> Page {pg}
             </button>
@@ -1008,10 +1008,10 @@ function AssistantMessage({
           <div className="ml-auto flex items-center gap-1.5">
             <button
               onClick={() => onSpeak(m)}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-all ${
                 isSpeaking
-                  ? 'border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900'
-                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+                  ? 'border-blue-600 bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-sm shadow-blue-600/25 dark:border-blue-400/60'
+                  : 'border-blue-200/80 bg-white text-blue-700 hover:border-blue-300 hover:bg-blue-50 dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-sky-300 dark:hover:bg-blue-900/50'
               }`}
               aria-label={isSpeaking ? 'Stop voice explanation' : 'Explain this answer aloud'}
               title={isSpeaking ? 'Stop voice explanation' : 'Explain this answer aloud in your selected language'}

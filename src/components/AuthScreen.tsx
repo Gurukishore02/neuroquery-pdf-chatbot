@@ -38,19 +38,22 @@ export const AuthScreen: React.FC<{ onAuthenticated: (user: User) => void }> = (
   };
 
   return (
-    <div className="flex min-h-full flex-col items-center justify-center bg-zinc-50 px-5 py-10 dark:bg-zinc-950">
-      <div className="w-full max-w-sm animate-fade-in">
+    <div className="relative flex min-h-full flex-col items-center justify-center overflow-hidden bg-gradient-to-br from-[#eef4ff] via-[#f5f9ff] to-[#e4f3ff] px-5 py-10 dark:from-[#060b1b] dark:via-[#0a132c] dark:to-[#081b34]">
+      {/* Ambient sapphire & cyan glow accents */}
+      <div aria-hidden className="pointer-events-none absolute -top-28 left-1/4 h-72 w-72 rounded-full bg-blue-500/20 blur-3xl dark:bg-blue-500/25" />
+      <div aria-hidden className="pointer-events-none absolute -bottom-24 right-1/4 h-72 w-72 rounded-full bg-cyan-400/20 blur-3xl dark:bg-cyan-500/20" />
+      <div className="relative w-full max-w-sm animate-fade-in">
         <div className="mb-8 flex flex-col items-center text-center">
-          <Logo className="h-9 w-9 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900" />
-          <h1 className="mt-4 text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+          <Logo className="brand-mark h-11 w-11 rounded-xl" />
+          <h1 className="mt-4 bg-gradient-to-r from-blue-700 via-indigo-700 to-cyan-600 bg-clip-text text-2xl font-semibold tracking-tight text-transparent dark:from-sky-300 dark:via-blue-300 dark:to-cyan-200">
             {mode === 'login' ? 'Sign in to NeuroQuery' : 'Create your account'}
           </h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-sm text-zinc-500 dark:text-blue-200/75">
             {mode === 'login' ? 'Ask questions about your documents and get cited answers.' : 'Your documents and conversations are saved to your account.'}
           </p>
         </div>
 
-        <div className="rounded-lg border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="rounded-xl border border-blue-200/80 bg-white/90 p-6 shadow-lg shadow-blue-900/10 backdrop-blur-sm dark:border-blue-800/60 dark:bg-[#0f1a36]/90 dark:shadow-black/30">
           <form onSubmit={submit} className="space-y-4" noValidate>
             {error && (
               <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
@@ -114,7 +117,7 @@ export const AuthScreen: React.FC<{ onAuthenticated: (user: User) => void }> = (
 
         <p className="mt-6 text-center text-sm text-zinc-500 dark:text-zinc-400">
           {mode === 'login' ? "Don't have an account? " : 'Already have an account? '}
-          <button onClick={() => switchMode(mode === 'login' ? 'signup' : 'login')} className="font-medium text-zinc-900 underline-offset-2 hover:underline dark:text-zinc-100">
+          <button onClick={() => switchMode(mode === 'login' ? 'signup' : 'login')} className="font-medium text-blue-600 underline-offset-2 hover:text-blue-700 hover:underline dark:text-sky-400 dark:hover:text-sky-300">
             {mode === 'login' ? 'Sign up' : 'Sign in'}
           </button>
         </p>
