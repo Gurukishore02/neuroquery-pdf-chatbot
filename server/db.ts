@@ -203,6 +203,17 @@ export async function initDb(): Promise<void> {
         size         BIGINT NOT NULL,
         created_at   BIGINT NOT NULL
       );
+
+      -- Lock down all tables from Supabase public Data API (anon/authenticated).
+      -- Our Express backend connects via the server-side Postgres role (DATABASE_URL).
+      ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE chats ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE sample_opens ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE figures ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE file_blobs ENABLE ROW LEVEL SECURITY;
     `);
   } else {
     const db = sqliteDb!;
