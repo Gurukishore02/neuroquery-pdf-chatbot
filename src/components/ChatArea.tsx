@@ -175,8 +175,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     const chosenCode = voiceLangRef.current;
     const isTeluguOrTenglish = chosenCode === 'te-roman' || chosenCode === 'te-IN';
     const sample = isTeluguOrTenglish && romanizedRef.current
-      ? `Namaskaram! Nenu ${ttsVoiceRef.current === 'browser' ? 'browser' : ttsVoiceRef.current} voice. Ee voice bagundha?`
-      : `Hello! This is the ${ttsVoiceRef.current === 'browser' ? 'browser' : ttsVoiceRef.current} voice for NeuroQuery.`;
+      ? 'Solar capacity 2025 lo 24.5 gigawatts perigindi.'
+      : 'Solar capacity increased to 24.5 gigawatts in 2025.';
     const previewRoman = isTeluguOrTenglish && romanizedRef.current;
     speakText(sample, previewRoman ? 'en-IN' : chosenCode, {
       voice: ttsVoiceRef.current,

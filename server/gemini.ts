@@ -245,12 +245,22 @@ function pcmToWav(pcm: Buffer, sampleRate = 24000): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
+/** Strips unnecessary greeting/intro filler so voice playback jumps straight into the explanation. */
+function stripLeadingIntro(text: string): string {
+  return String(text || '')
+    .replace(
+      /^(?:(?:hello|hi|hey|sure|okay|alright|namaskaram|namaste)[,!.\s]+)*(?:(?:here(?:'s| is)(?: a)?(?: brief| short| quick| simple)? (?:summary|explanation|answer)(?: of (?:the|this) document)?|according to (?:the|this) (?:document|pdf|report|text)|based on (?:the|this) (?:document|pdf|report|text)|in (?:the|this) (?:document|pdf|report)|from (?:the|this) (?:document|pdf|report)|let me explain|ee (?:document|pdf|report) (?:prakaram|lo))[:,.\s-]*)/i,
+      ''
+    )
+    .trim();
+}
+
 /**
  * Rewrites/explains a generated answer as a concise, natural spoken script in the user's chosen
  * language (English, Telugu, Tenglish, Hindi, Tamil, etc.) before sending it to Gemini TTS.
  */
 async function buildSpokenExplanation(text: string, targetLanguage?: string, romanized?: boolean): Promise<string> {
-  const clean = stripMarkdownForTts(text).slice(0, 1800);
+  const clean = stripLeadingIntro(stripMarkdownForTts(text)).slice(0, 1800);
   if (!clean || !targetLanguage || targetLanguage === 'auto') return clean;
   const isIndianTarget = /(telugu|tenglish|hindi|hinglish|tamil|tanglish|kannada|malayalam|bengali|marathi|gujarati|punjabi)/i.test(targetLanguage);
   const romanNote =
@@ -270,8 +280,8 @@ async function buildSpokenExplanation(text: string, targetLanguage?: string, rom
                 parts: [
                   {
                     text:
-                      `Explain the following document answer simply and clearly for a listener in 2-3 SHORT natural spoken sentences (under 320 characters total) in ${targetLanguage}.${romanNote} ` +
-                      'Output ONLY the spoken explanation text (no headings, no bullets, no markdown, no extra intro).\n\n' +
+                      `Explain the following document answer directly in 2-3 SHORT natural spoken sentences (under 320 characters total) in ${targetLanguage}.${romanNote} ` +
+                      'Start IMMEDIATELY with the main fact/explanation. NO greetings, NO "According to the document", NO "Here is", NO "Ee document prakaram", NO headings, NO markdown, NO intro.\n\n' +
                       clean,
                   },
                 ],
@@ -288,7 +298,7 @@ async function buildSpokenExplanation(text: string, targetLanguage?: string, rom
         .filter((p: any) => !p?.thought)
         .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
         .join('');
-      const out = stripMarkdownForTts(rawOut);
+      const out = stripLeadingIntro(stripMarkdownForTts(rawOut));
       if (out) return out.slice(0, 1800);
     } catch {
       /* fall through to original text */
@@ -324,12 +334,11 @@ export async function synthesizeWithGemini(input: {
   // Fast path: skip the extra LLM rewrite call when the answer is already short & crisp (saves 2-3s).
   const needsRewrite =
     input.explain && input.language && input.language !== 'auto' && baseText.length > 360;
-  const cleanText = needsRewrite
-    ? await buildSpokenExplanation(baseText, input.language, input.romanized)
-    : baseText;
-  const styleHint = input.romanized
-    ? 'Read this naturally in a warm, clear Indian-accented voice (it may contain Telugu/Hindi words written in English letters, like Tenglish/Hinglish):'
-    : 'Read this naturally in a warm, clear voice:';
+  const cleanText = stripLeadingIntro(
+    needsRewrite
+      ? await buildSpokenExplanation(baseText, input.language, input.romanized)
+      : baseText
+  ) || baseText;
 
   const makeFallbackErr = (status: number, message: string, code: string) => {
     const err = new HttpError(status, message, code) as HttpError & { spokenText?: string };
@@ -347,7 +356,8 @@ export async function synthesizeWithGemini(input: {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: `${styleHint}\n${cleanText}` }] }],
+            // Pass pure spoken text ONLY — Gemini TTS reads any prompt/style instruction aloud as an intro.
+            contents: [{ parts: [{ text: cleanText }] }],
             generationConfig: {
               responseModalities: ['AUDIO'],
               speechConfig: {
