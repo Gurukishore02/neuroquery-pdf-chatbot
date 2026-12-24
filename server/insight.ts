@@ -297,65 +297,140 @@ export interface WebResult {
 }
 
 // Circuit breaker: when Google Search grounding quota is exhausted on free-tier keys,
-// skip retrying it for 5 minutes so every question responds 2-5 seconds faster.
+// skip retrying Gemini Search for 30 minutes and automatically fall back to free public web APIs
+// (Wikipedia Search/Extracts + DuckDuckGo Instant Answer — zero API keys, zero quota limits).
 let searchCooldownUntil = 0;
 
-export async function searchWeb(question: string, documentTopic: string): Promise<WebResult> {
-  if (Date.now() < searchCooldownUntil) {
-    throw new HttpError(429, 'Web search temporarily skipped (quota cooldown).', 'RATE_LIMIT');
-  }
-  let data: any;
-  try {
-    data = await geminiChain(
-      SEARCH_MODELS,
-      {
-        tools: [{ google_search: {} }],
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text:
-                  'A user is reading a PRIVATE document (it is not on the internet, do not search for it or describe it). ' +
-                  `Its general subject: ${documentTopic.slice(0, 300)}\n\n` +
-                  `Their question: ${question}\n\n` +
-                  'Search the public web for general, current, reliable information on the same topic (industry data, standards, regulations, typical values, definitions). ' +
-                  "If the question is about the document's own internal facts (its own sales figures, people, regions, targets, budgets, plans), those cannot be on the public web: " +
-                  "do NOT report other organisations' figures or sample datasets as if they were comparable. Instead give general context only (e.g. what a metric means, typical industry benchmarks), " +
-                  'clearly labelled as general context, or reply exactly "No public information applies to this question." ' +
-                  'Answer in 3-5 factual sentences with specific figures where available. Do not mention the private document.',
-              },
-            ],
-          },
-        ] satisfies GeminiContent[],
-        generationConfig: { temperature: 0.2, maxOutputTokens: 800 },
-      },
-      { timeoutMs: 12_000, maxWaitMs: 0 }
-    );
-  } catch (err: any) {
-    if (err?.code === 'RATE_LIMIT') {
-      searchCooldownUntil = Date.now() + 5 * 60_000;
-    }
-    throw err;
-  }
+const WEB_STOP = new Set(
+  'a an the and or of to in on for with by at from is are was were be been what which who whom whose when where why how does do did this that these those it its as into about than then there their they them can could should would will may might must not no yes any all each per page pages pdf document file report please tell me give list explain compare summary overview gurinchi cheppu chey ante entha ela em ikkada idi avi ee aa lo ki ni tho kosam gaa undi undha unnayi'.split(
+    ' '
+  )
+);
 
-  const summary = textFromGemini(data)
-    .replace(/\s+([.,;])/g, '$1')
-    .trim();
+function buildFreeWebQuery(question: string, documentTopic: string): string {
+  const qTerms = (question.match(/[\p{L}\p{N}][\p{L}\p{N}.%+-]{1,}/gu) || [])
+    .filter((w) => !WEB_STOP.has(w.toLowerCase()))
+    .slice(0, 7);
+  if (qTerms.length >= 2) return qTerms.join(' ');
+  const tTerms = (documentTopic.match(/[\p{L}\p{N}][\p{L}\p{N}.%+-]{2,}/gu) || [])
+    .filter((w) => !WEB_STOP.has(w.toLowerCase()))
+    .slice(0, 4);
+  return [...new Set([...qTerms, ...tTerms])].slice(0, 7).join(' ');
+}
 
-  const chunks: any[] = data?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-  const seen = new Set<string>();
+async function searchFreeWeb(question: string, documentTopic: string): Promise<WebResult | null> {
+  const query = buildFreeWebQuery(question, documentTopic);
+  if (!query || query.length < 3) return null;
+
+  const headers = { 'User-Agent': 'NeuroQueryAI/1.0 (https://github.com/Gurukishore02/neuroquery-pdf-chatbot)' };
+  const wikiUrl =
+    `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}` +
+    '&gsrlimit=3&prop=extracts&exintro=1&explaintext=1&exsentences=2&exlimit=3&format=json';
+  const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
+
+  const [wikiData, ddgData] = await Promise.all([
+    fetch(wikiUrl, { headers, signal: AbortSignal.timeout(4500) })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    fetch(ddgUrl, { headers, signal: AbortSignal.timeout(4500) })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+  ]);
+
   const sources: WebSource[] = [];
-  for (const c of chunks) {
-    const uri = c?.web?.uri;
-    if (!uri || !/^https?:\/\//i.test(uri)) continue;
-    const key = uri.replace(/[#?].*$/, '');
-    if (seen.has(key)) continue;
-    seen.add(key);
-    sources.push({ title: String(c?.web?.title || uri).slice(0, 140), url: uri });
-    if (sources.length >= 5) break;
+  const snippets: string[] = [];
+  const seen = new Set<string>();
+
+  const ddgText = String(ddgData?.AbstractText || '').trim();
+  const ddgLink = String(ddgData?.AbstractURL || '').trim();
+  if (ddgText && /^https?:\/\//i.test(ddgLink)) {
+    snippets.push(ddgText.slice(0, 420));
+    seen.add(ddgLink);
+    sources.push({ title: String(ddgData?.Heading || 'DuckDuckGo').slice(0, 120), url: ddgLink });
   }
-  return { summary, sources };
+
+  const pagesObj = wikiData?.query?.pages ?? {};
+  const wikiPages = Object.values(pagesObj)
+    .map((p: any) => ({
+      index: Number(p?.index) || 99,
+      title: String(p?.title || '').trim(),
+      extract: String(p?.extract || '').replace(/\s+/g, ' ').trim(),
+    }))
+    .filter((p) => p.title && p.extract)
+    .sort((a, b) => a.index - b.index);
+
+  for (const p of wikiPages) {
+    const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(p.title.replace(/ /g, '_'))}`;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    snippets.push(`${p.title}: ${p.extract.slice(0, 360)}`);
+    sources.push({ title: `${p.title} — Wikipedia`.slice(0, 120), url });
+    if (sources.length >= 3) break;
+  }
+
+  if (sources.length === 0 || snippets.length === 0) return null;
+  return {
+    summary: `General public context (Wikipedia/DuckDuckGo): ${snippets.join(' ')}`,
+    sources,
+  };
+}
+
+export async function searchWeb(question: string, documentTopic: string): Promise<WebResult | null> {
+  if (Date.now() >= searchCooldownUntil) {
+    try {
+      const data = await geminiChain(
+        SEARCH_MODELS,
+        {
+          tools: [{ google_search: {} }],
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text:
+                    'A user is reading a PRIVATE document (it is not on the internet, do not search for it or describe it). ' +
+                    `Its general subject: ${documentTopic.slice(0, 300)}\n\n` +
+                    `Their question: ${question}\n\n` +
+                    'Search the public web for general, current, reliable information on the same topic (industry data, standards, regulations, typical values, definitions). ' +
+                    "If the question is about the document's own internal facts (its own sales figures, people, regions, targets, budgets, plans), those cannot be on the public web: " +
+                    "do NOT report other organisations' figures or sample datasets as if they were comparable. Instead give general context only (e.g. what a metric means, typical industry benchmarks), " +
+                    'clearly labelled as general context, or reply exactly "No public information applies to this question." ' +
+                    'Answer in 3-5 factual sentences with specific figures where available. Do not mention the private document.',
+                },
+              ],
+            },
+          ] satisfies GeminiContent[],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 800 },
+        },
+        { timeoutMs: 10_000, maxWaitMs: 0 }
+      );
+
+      const summary = textFromGemini(data)
+        .replace(/\s+([.,;])/g, '$1')
+        .trim();
+
+      const chunks: any[] = data?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      const seen = new Set<string>();
+      const sources: WebSource[] = [];
+      for (const c of chunks) {
+        const uri = c?.web?.uri;
+        if (!uri || !/^https?:\/\//i.test(uri)) continue;
+        const key = uri.replace(/[#?].*$/, '');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        sources.push({ title: String(c?.web?.title || uri).slice(0, 140), url: uri });
+        if (sources.length >= 5) break;
+      }
+      if (summary || sources.length) return { summary, sources };
+    } catch (err: any) {
+      if (err?.code === 'RATE_LIMIT') {
+        searchCooldownUntil = Date.now() + 30 * 60_000;
+      }
+    }
+  }
+
+  // Seamless zero-key fallback so users still get cited web context without quota warnings.
+  return searchFreeWeb(question, documentTopic);
 }
 
 // ---------------------------------------------------------------------------

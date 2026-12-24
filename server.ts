@@ -1220,14 +1220,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
             })
         : Promise.resolve({} as Record<string, string>),
       useWeb
-        ? insight.searchWeb(question, doc.summary || doc.name.replace(/\.pdf$/i, '')).catch((err: any) => {
-            notes.push(
-              err?.code === 'RATE_LIMIT'
-                ? 'Web search skipped: Gemini Search quota is unavailable on this plan/key.'
-                : `Web search skipped: ${err?.message || 'search unavailable'}`
-            );
-            return null;
-          })
+        ? insight.searchWeb(question, doc.summary || doc.name.replace(/\.pdf$/i, '')).catch(() => null)
         : Promise.resolve(null),
     ]);
 
