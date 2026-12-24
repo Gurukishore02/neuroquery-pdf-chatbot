@@ -28,6 +28,7 @@ if (process.argv.includes('--seed') || process.env.SEED_DEMO === 'true') {
 const figs = await import('./server/figureStore.ts');
 const insight = await import('./server/insight.ts');
 const gemini = await import('./server/gemini.ts');
+const rag = await import('./server/rag.ts');
 const { computeAccuracy } = await import('./server/accuracy.ts');
 const { buildChatPdf } = await import('./server/exportPdf.ts');
 const { convertToPdf } = await import('./server/convert.ts');
@@ -221,6 +222,11 @@ app.get('/api/health', (_req, res) => {
     status: 'ok',
     provider: 'gemini',
     database: DB_KIND,
+    rag: {
+      mode: rag.RAG_BACKEND,
+      embedModel: rag.EMBED_MODEL,
+      dimensions: rag.EMBED_DIM,
+    },
     hasApiKey: hasApiKey(),
     sttProvider: 'gemini',
     ttsProvider: 'gemini',
@@ -312,6 +318,7 @@ app.use(
     isSample: (id) => SAMPLES.has(id),
     forgetText,
     deleteFigures: figs.deleteFigures,
+    deleteChunks: rag.deleteDocumentChunks,
   })
 );
 
@@ -364,6 +371,7 @@ app.delete('/api/me', authLimiter, async (req, res) => {
     for (const d of docs) {
       forgetText(d.id);
       await figs.deleteFigures(d.id);
+      await rag.deleteDocumentChunks(d.id);
     }
     await deleteBlobPrefix(`uploads/${req.user!.id}/`, path.join(UPLOAD_DIR, req.user!.id));
     await auth.endSession(req, res);
@@ -717,6 +725,7 @@ app.post('/api/documents', uploadLimiter, jsonUpload, async (req, res) => {
 
     const row = (await q.get<DocumentRow>('SELECT * FROM documents WHERE id = ?', id))!;
     figs.describeInBackground(id, pages);
+    void rag.indexDocumentChunks(id, req.user!.id, pages).catch((e) => console.warn('[rag:index] background failed:', e?.message || e));
     res.status(201).json({
       document: {
         ...publicDocument(row),
@@ -766,6 +775,7 @@ app.delete('/api/documents/:id', async (req, res) => {
     await deleteBlob(`uploads/${row.user_id}/${row.id}.pdf`, row.file_path);
     forgetText(row.id);
     await figs.deleteFigures(row.id);
+    await rag.deleteDocumentChunks(row.id);
     res.json({ ok: true });
   } catch (err) {
     sendError(res, err, 'Could not delete document.');
@@ -968,6 +978,162 @@ app.post('/api/audio/speak', voiceLimiter, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// RAG Inspection & Cross-Document Semantic Search / Q&A
+// ---------------------------------------------------------------------------
+app.get('/api/documents/:id/rag', async (req, res) => {
+  try {
+    const doc = await resolveDocument(req.user!, req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.', code: 'DOC_NOT_FOUND' });
+      return;
+    }
+    const stats = await rag.getDocumentRagStats(doc.id);
+    res.json(stats);
+  } catch (err) {
+    sendError(res, err, 'Could not inspect RAG index status.');
+  }
+});
+
+app.post('/api/documents/:id/rag/reindex', uploadLimiter, async (req, res) => {
+  try {
+    const doc = await resolveDocument(req.user!, req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.', code: 'DOC_NOT_FOUND' });
+      return;
+    }
+    const rawPages = await getPageTexts(doc.id, await doc.base64());
+    const figureRows = await figs.figuresFor(doc.id);
+    const pages = figs.pagesWithFigures(rawPages, figureRows);
+    await rag.indexDocumentChunks(doc.id, doc.userId ?? figs.SAMPLE_OWNER, pages, { force: true });
+    res.json(await rag.getDocumentRagStats(doc.id));
+  } catch (err) {
+    sendError(res, err, 'Could not reindex document.');
+  }
+});
+
+app.post('/api/chat/all', chatLimiter, async (req, res) => {
+  try {
+    const { question } = req.body ?? {};
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 160) : 'auto';
+    const romanized = req.body?.romanized === true;
+    const includeSamples = req.body?.includeSamples !== false;
+    if (typeof question !== 'string' || !question.trim()) {
+      res.status(400).json({ error: 'Question is required.' });
+      return;
+    }
+    if (!hasApiKey()) {
+      throw new HttpError(503, 'GEMINI_API_KEY is not configured on the server.', 'NO_API_KEY');
+    }
+
+    const uploads = await q.all<DocumentRow>('SELECT * FROM documents WHERE user_id = ? ORDER BY last_opened_at DESC LIMIT 20', req.user!.id);
+    const docsList: { id: string; name: string; ownerId: string; isSample: boolean; loadPages: () => Promise<string[]> }[] = uploads.map((d) => ({
+      id: d.id,
+      name: d.name,
+      ownerId: d.user_id,
+      isSample: false,
+      loadPages: async () => {
+        const buf = await readBlob(`uploads/${d.user_id}/${d.id}.pdf`, d.file_path);
+        if (!buf) return [];
+        const raw = await getPageTexts(d.id, buf.toString('base64'));
+        return figs.pagesWithFigures(raw, await figs.figuresFor(d.id));
+      },
+    }));
+    if (includeSamples) {
+      for (const s of SAMPLE_DOCUMENTS) {
+        docsList.push({
+          id: s.id,
+          name: s.name,
+          ownerId: figs.SAMPLE_OWNER,
+          isSample: true,
+          loadPages: async () => {
+            const raw = await getPageTexts(s.id, s.base64);
+            return figs.pagesWithFigures(raw, await figs.figuresFor(s.id));
+          },
+        });
+      }
+    }
+    if (docsList.length === 0) {
+      res.status(400).json({ error: 'Upload at least one document first.' });
+      return;
+    }
+
+    // Lazily index any unindexed docs so cross-doc semantic search covers all PDFs.
+    await Promise.all(
+      docsList.map(async (d) => {
+        const st = await rag.getDocumentRagStats(d.id);
+        if (!st.indexed) {
+          const pages = await d.loadPages().catch(() => [] as string[]);
+          if (pages.some((p) => p.trim())) {
+            await rag.indexDocumentChunks(d.id, d.ownerId, pages).catch(() => 0);
+          }
+        }
+      })
+    );
+
+    const byId = new Map(docsList.map((d) => [d.id, d]));
+    const { hits, mode } = await rag.searchAcrossDocuments(
+      docsList.map((d) => d.id),
+      question.trim(),
+      10
+    );
+
+    if (hits.length === 0) {
+      res.json({
+        answer: 'No relevant passages were found across your documents.',
+        sources: [],
+        retrieval: { mode, chunksUsed: 0, documentsSearched: docsList.length },
+      });
+      return;
+    }
+
+    const contextText = hits
+      .map((h, i) => `[Source ${i + 1} · "${byId.get(h.documentId)?.name || h.documentId}" · Page ${h.page}]\n${h.content}`)
+      .join('\n\n');
+
+    const rich = await insight.composeAnswer({
+      question: question.trim(),
+      documentName: `All Documents (${docsList.length} PDFs)`,
+      pageCount: 9999,
+      context: contextText,
+      history: [],
+      figures: [],
+      web: null,
+      language,
+      romanized,
+    });
+
+    const uniqueSources = new Map<string, { documentId: string; documentName: string; isSample: boolean; page: number; excerpt: string; score: number }>();
+    for (const h of hits) {
+      const key = `${h.documentId}:${h.page}`;
+      const d = byId.get(h.documentId);
+      if (!uniqueSources.has(key) && d) {
+        uniqueSources.set(key, {
+          documentId: d.id,
+          documentName: d.name,
+          isSample: d.isSample,
+          page: h.page,
+          excerpt: h.content.slice(0, 220),
+          score: h.score,
+        });
+      }
+    }
+
+    res.json({
+      answer: rich.answer,
+      example: rich.example,
+      sources: [...uniqueSources.values()].slice(0, 6),
+      retrieval: {
+        mode,
+        chunksUsed: hits.length,
+        documentsSearched: docsList.length,
+      },
+    });
+  } catch (err) {
+    sendError(res, err, 'Could not search across your documents.');
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
 /**
@@ -1022,8 +1188,9 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
       : [];
     const lastQuestion = [...turns].reverse().find((t) => t.role === 'user')?.text ?? '';
     const retrievalQuery = `${question} ${lastQuestion}`;
-    const context = buildContext(pages, retrievalQuery);
-    const contextPages = [...context.matchAll(/^\[Page (\d+)\]/gm)].map((m) => Number(m[1]));
+    const hybrid = await rag.retrieveHybridContext(doc.id, doc.userId ?? figs.SAMPLE_OWNER, pages, retrievalQuery);
+    const context = hybrid.context;
+    const contextPages = hybrid.matchedPages;
 
     // Choose diagrams worth showing/explaining for this question.
     const visual = insight.asksAboutVisuals(question);
@@ -1097,6 +1264,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
         const row = chosen.find((c) => c.id === fi.id)!;
         return { ...fi, box: JSON.parse(row.box), url: figs.figureUrl(doc.id, fi.id) };
       }),
+      retrieval: hybrid.retrieval,
       notes,
     };
 

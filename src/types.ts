@@ -48,6 +48,23 @@ export interface ChatMessage {
   notes?: string[];
   /** Document-vs-web accuracy analytics (server/accuracy.ts). */
   accuracy?: AccuracyReport;
+  /** Hybrid RAG retrieval metadata (pgvector semantic + keyword RRF). */
+  retrieval?: RetrievalInfo;
+}
+
+export interface RetrievalInfo {
+  mode: 'hybrid-pgvector' | 'hybrid-sqlite' | 'keyword';
+  chunksUsed: number;
+  totalChunks: number;
+  semanticHits: number;
+  keywordHits: number;
+}
+
+export interface CrossDocResponse {
+  answer: string;
+  example?: string;
+  sources: { documentId: string; documentName: string; isSample: boolean; page: number; excerpt: string; score: number }[];
+  retrieval: { mode: 'hybrid-pgvector' | 'hybrid-sqlite' | 'keyword'; chunksUsed: number; documentsSearched: number };
 }
 
 export type ClaimStatus = 'match' | 'partial' | 'conflict' | 'document_only' | 'web_only';
@@ -107,6 +124,8 @@ export interface SampleDocumentItem {
 export interface HealthStatus {
   reachable: boolean;
   hasApiKey: boolean;
+  database?: 'postgres' | 'sqlite';
+  rag?: { mode: string; embedModel: string; dimensions: number };
 }
 
 export interface Citation {

@@ -1029,6 +1029,18 @@ function AssistantMessage({
               <FileText className="h-3 w-3" /> Page {pg}
             </button>
           ))}
+          {m.retrieval && (
+            <span
+              className="badge"
+              title={`Retrieved ${m.retrieval.chunksUsed}/${m.retrieval.totalChunks} chunks (${m.retrieval.semanticHits} semantic, ${m.retrieval.keywordHits} keyword)`}
+            >
+              {m.retrieval.mode === 'hybrid-pgvector'
+                ? 'Hybrid RAG · pgvector'
+                : m.retrieval.mode === 'hybrid-sqlite'
+                  ? 'Hybrid RAG'
+                  : 'Keyword'}
+            </span>
+          )}
           <div className="ml-auto flex items-center gap-1.5">
             <button
               onClick={() => onSpeak(m)}

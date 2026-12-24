@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ChatSummary,
+  CrossDocResponse,
   DashboardData,
   DocumentInfo,
   DocumentSummary,
@@ -166,6 +167,27 @@ export const api = {
         },
         signal
       )
+    );
+  },
+
+  // Cross-document Hybrid RAG Q&A & index inspection
+  ragStatus: (documentId: string) =>
+    request<{ indexed: boolean; chunks: number; embedded: number; mode: string; model: string; dimensions: number }>(
+      `/api/documents/${encodeURIComponent(documentId)}/rag`
+    ),
+  askAll: (question: string, includeSamples = true) => {
+    const lang = findVoiceLanguage(getVoiceLang());
+    const isExplicitNonIndian = lang.code !== 'auto' && !/^(te|hi|ta|kn|ml|bn|mr|gu|pa)(-|$)/.test(lang.code);
+    const sendRomanized =
+      lang.code === 'te-roman' || lang.code === 'hi-roman' ? true : isExplicitNonIndian ? false : getRomanized();
+    return request<CrossDocResponse>(
+      '/api/chat/all',
+      send('POST', {
+        question,
+        includeSamples,
+        language: lang.promptName || 'auto',
+        romanized: sendRomanized,
+      })
     );
   },
 };

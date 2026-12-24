@@ -16,6 +16,8 @@ interface AdminDeps {
   forgetText: (id: string) => void;
   /** Removes extracted figure rows and PNG files for a deleted document. */
   deleteFigures: (id: string) => Promise<void>;
+  /** Removes vector RAG chunks for a deleted document. */
+  deleteChunks: (id: string) => Promise<void>;
 }
 
 const DAY = 86_400_000;
@@ -43,13 +45,14 @@ async function docDiskBytes(doc: Pick<DocumentRow, 'id' | 'file_path' | 'size'>)
   return pdfBytes + figs.reduce((sum, f) => sum + fileBytes(f.file_path), 0);
 }
 
-async function removeUploadedDocument(doc: DocumentRow, deps: Pick<AdminDeps, 'forgetText' | 'deleteFigures'>): Promise<void> {
+async function removeUploadedDocument(doc: DocumentRow, deps: Pick<AdminDeps, 'forgetText' | 'deleteFigures' | 'deleteChunks'>): Promise<void> {
   await q.run('DELETE FROM messages WHERE document_id = ?', doc.id);
   await q.run('DELETE FROM chats WHERE document_id = ?', doc.id);
   await q.run('DELETE FROM documents WHERE id = ?', doc.id);
   await deleteBlob(`uploads/${doc.user_id}/${doc.id}.pdf`, doc.file_path);
   deps.forgetText(doc.id);
   await deps.deleteFigures(doc.id);
+  await deps.deleteChunks(doc.id);
 }
 
 export function adminRouter(deps: AdminDeps): express.Router {
@@ -204,6 +207,7 @@ export function adminRouter(deps: AdminDeps): express.Router {
       for (const d of docs) {
         deps.forgetText(d.id);
         await deps.deleteFigures(d.id);
+        await deps.deleteChunks(d.id);
       }
       await deleteBlobPrefix(`uploads/${target.id}/`, path.join(UPLOAD_DIR, target.id));
       res.json({ ok: true });

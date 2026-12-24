@@ -228,6 +228,8 @@ export async function initDb(): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_figures_doc ON figures(document_id, page, idx);
 
+      CREATE EXTENSION IF NOT EXISTS vector;
+
       CREATE TABLE IF NOT EXISTS file_blobs (
         key          TEXT PRIMARY KEY,
         content_type TEXT NOT NULL,
@@ -235,6 +237,20 @@ export async function initDb(): Promise<void> {
         size         BIGINT NOT NULL,
         created_at   BIGINT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS doc_chunks (
+        id          TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        owner_id    TEXT NOT NULL,
+        page        INTEGER NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        content     TEXT NOT NULL,
+        embedding   vector(768),
+        created_at  BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_doc_chunks_doc ON doc_chunks(document_id, page, chunk_index);
+      CREATE INDEX IF NOT EXISTS idx_doc_chunks_owner ON doc_chunks(owner_id);
+      CREATE INDEX IF NOT EXISTS idx_doc_chunks_embedding_hnsw ON doc_chunks USING hnsw (embedding vector_cosine_ops);
 
       -- Lock down all tables from Supabase public Data API (anon/authenticated).
       -- Our Express backend connects via the server-side Postgres role (DATABASE_URL).
@@ -246,6 +262,7 @@ export async function initDb(): Promise<void> {
       ALTER TABLE sample_opens ENABLE ROW LEVEL SECURITY;
       ALTER TABLE figures ENABLE ROW LEVEL SECURITY;
       ALTER TABLE file_blobs ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE doc_chunks ENABLE ROW LEVEL SECURITY;
     `);
     } catch (err) {
       throw new Error(describePgError(err));
@@ -333,6 +350,19 @@ export async function initDb(): Promise<void> {
         created_at  INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_figures_doc ON figures(document_id, page, idx);
+
+      CREATE TABLE IF NOT EXISTS doc_chunks (
+        id          TEXT PRIMARY KEY,
+        document_id TEXT NOT NULL,
+        owner_id    TEXT NOT NULL,
+        page        INTEGER NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        content     TEXT NOT NULL,
+        embedding   TEXT,
+        created_at  INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_doc_chunks_doc ON doc_chunks(document_id, page, chunk_index);
+      CREATE INDEX IF NOT EXISTS idx_doc_chunks_owner ON doc_chunks(owner_id);
     `);
 
     addSqliteColumnIfMissing(db, 'users', 'role', "TEXT NOT NULL DEFAULT 'user'");
